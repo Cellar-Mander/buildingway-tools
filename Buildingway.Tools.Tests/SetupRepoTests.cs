@@ -311,6 +311,51 @@ public sealed class SetupRepoTests : IDisposable
             File.ReadAllLines(Exclude));
     }
 
+    [Fact]
+    public void TheBundledMutantTriageRunsTheWrittenMutationCommands()
+    {
+        var script = Path.Combine(root, "mutant-triage");
+        using (var resource = typeof(SetupRepo).Assembly.GetManifestResourceStream("mutant-triage")!)
+        using (var file = File.Create(script))
+        {
+            resource.CopyTo(file);
+        }
+        var commands = SetupRepo.LocalFiles("SayMyName")[0].Content.ReplaceLineEndings("\n").Split('\n')
+            .Where(l => l.StartsWith("mutation_run=", StringComparison.Ordinal) || l.StartsWith("mutation_rerun=", StringComparison.Ordinal))
+            .Select(l => l[(l.IndexOf('=') + 1)..])
+            .ToList();
+        Assert.Equal(2, commands.Count);
+
+        var python = Environment.GetEnvironmentVariable("BUILDINGWAY_PYTHON");
+        var start = new System.Diagnostics.ProcessStartInfo(string.IsNullOrEmpty(python) ? (OperatingSystem.IsWindows() ? "python" : "python3") : python)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("""
+            import importlib.machinery, importlib.util, sys
+            loader = importlib.machinery.SourceFileLoader("mutant_triage", sys.argv[1])
+            mt = importlib.util.module_from_spec(importlib.util.spec_from_loader("mutant_triage", loader))
+            loader.exec_module(mt)
+            print(" ".join(str(mt.unguarded(c)) for c in sys.argv[2:]))
+            """);
+        start.ArgumentList.Add(script);
+        // Plain dotnet stryker shows the guard check is live
+        foreach (var command in commands.Append("cd SayMyName.Core.Tests && dotnet stryker"))
+        {
+            start.ArgumentList.Add(command);
+        }
+        start.Environment.Remove("CI");  // CI=true turns the guard off
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEnd();
+        var stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+
+        Assert.True(process.ExitCode == 0, stderr);
+        Assert.Equal("False False True", stdout.Trim());
+    }
+
     // git rev-parse prints Windows paths with forward slashes
     [Theory]
     [InlineData(false)]
