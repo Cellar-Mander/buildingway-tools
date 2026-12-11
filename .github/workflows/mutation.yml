@@ -2,7 +2,7 @@ name: Mutation
 
 # Advisory: Stryker.NET reports which plausible faults the tests would miss. No score threshold;
 # keep "mutation / mutation" and "mutation / kill-report" out of required checks. Label a PR
-# "mutation" for a full run instead of only the changed code.
+# "mutation" for a full run instead of only the changed lines, e.g. when it deletes or weakens tests.
 on:
   pull_request:
     types: [ opened, synchronize, reopened, labeled ]
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   mutation:
-    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@4902219a8a2fb752f2ab4aa75af2d46a99e5dd91 # v0.10.0
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
     permissions:
       contents: read
       packages: read

@@ -108,4 +108,4 @@ jobs:
       run: .github/scripts/ebd-scripts check
 
   lint:
-    uses: Cellar-Mander/buildingway-ci/.github/workflows/workflow-lint.yml@4902219a8a2fb752f2ab4aa75af2d46a99e5dd91 # v0.10.0
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/workflow-lint.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
