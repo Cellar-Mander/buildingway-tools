@@ -1,4 +1,4 @@
 # Copies of Cellar-Mander/ebd's bin/, through the public mirror Cellar-Mander/ebd-scripts; change them in ebd, not here.
 # Each line: script, the ebd commit it was copied at, its SHA-256. .github/scripts/ebd-scripts checks and syncs them.
-revert-check   ebd 688e169  83b34b5566ddd73bca5f4e5131f37a7dc69a955c4b88ed5c39e4f0aab0e99983
-mutant-triage  ebd 688e169  2e4eb0b90da74ebb1a199f286cd857b20996fc98903f124f6b57775e8cce929e
+revert-check   ebd 12b30c5  adc9452abf8faa1c033818943a66a22648b2f5e5377f327b8a1db45d2633a9f6
+mutant-triage  ebd 12b30c5  2e4eb0b90da74ebb1a199f286cd857b20996fc98903f124f6b57775e8cce929e
