@@ -18,18 +18,19 @@ sum() { printf '%s\n' "$1" | sha256sum | cut -d' ' -f1; }
 a1=$(sum a1) b1=$(sum b1) a2=$(sum a2)
 old=1111111 new=2222222aaaabbbbccccddddeeeeffff000011112
 
-# The mirror at ebd $new: a changed, b gone, c new (not listed here, so ignored)
+# The mirror at skinkit $new: a changed, b gone, c new (not listed here, so ignored), and a harness file
+# under mutation/, which nothing here copies
 mirror=$work/mirror
 mkdir -p "$mirror/bin"
 echo a2 > "$mirror/bin/a"; echo c1 > "$mirror/bin/c"
-printf 'ebd %s\na %s\nc %s\n' "$new" "$a2" "$(sum c1)" > "$mirror/MANIFEST"
+printf 'skinkit %s\na %s\nc %s\nmutation/mutation.sh %s\n' "$new" "$a2" "$(sum c1)" "$(sum h1)" > "$mirror/MANIFEST"
 
 repo=$work/repo
 mkdir -p "$repo/Buildingway.Tools/Scripts"
 cd "$repo"
 setup() {
   echo a1 > Buildingway.Tools/Scripts/a; echo b1 > Buildingway.Tools/Scripts/b
-  printf '# Copies of ebd'"'"'s bin/.\n\na  ebd %s  %s\nb  ebd %s  %s\n' "$old" "$a1" "$old" "$b1" > Buildingway.Tools/Scripts/SOURCES
+  printf '# Copies of skinkit'"'"'s dev-tools.\n\na  skinkit %s  %s\nb  skinkit %s  %s\n' "$old" "$a1" "$old" "$b1" > Buildingway.Tools/Scripts/SOURCES
   cat > Buildingway.Tools/Buildingway.Tools.csproj <<'EOF'
     <EmbeddedResource Include="Scripts\a" LogicalName="a" />
     <EmbeddedResource Include="Scripts\b" LogicalName="b" />
@@ -39,8 +40,8 @@ EOF
 setup
 expect_rc 0 "$tool" check
 expect_rc 1 "$tool" check --latest "$mirror"
-grep -q "a differs from ebd's latest (2222222)" "$work/out" || fail "--latest didn't report a"
-grep -q "b has left ebd" "$work/out" || fail "--latest didn't report b leaving"
+grep -q "a differs from skinkit's latest (2222222)" "$work/out" || fail "--latest didn't report a"
+grep -q "b has left skinkit" "$work/out" || fail "--latest didn't report b leaving"
 
 echo edited > Buildingway.Tools/Scripts/a
 expect_rc 1 "$tool" check
@@ -52,9 +53,15 @@ expect_rc 1 "$tool" check
 grep -q "b is listed but" "$work/out" || fail "missing copy not reported"
 
 setup
-echo "a ebd $old" >> Buildingway.Tools/Scripts/SOURCES
+echo "a skinkit $old" >> Buildingway.Tools/Scripts/SOURCES
 expect_rc 1 "$tool" check
-grep -q "can't read 'a ebd $old'" "$work/out" || fail "line without a hash not reported"
+grep -q "can't read 'a skinkit $old'" "$work/out" || fail "line without a hash not reported"
+
+# A line still naming ebd as the origin is refused
+setup
+echo "c  ebd $old  $(sum c1)" >> Buildingway.Tools/Scripts/SOURCES
+expect_rc 1 "$tool" check
+grep -q "can't read 'c  ebd $old" "$work/out" || fail "ebd origin line not reported"
 
 setup
 expect_rc 0 "$tool" sync "$mirror"
@@ -63,7 +70,7 @@ expect_rc 0 "$tool" sync "$mirror"
 [[ ! -e Buildingway.Tools/Scripts/c ]] || fail "sync copied unlisted c"
 grep -q 'Scripts\\b' Buildingway.Tools/Buildingway.Tools.csproj && fail "sync left b's EmbeddedResource"
 grep -q 'Scripts\\a' Buildingway.Tools/Buildingway.Tools.csproj || fail "sync removed a's EmbeddedResource"
-want=$(printf '# Copies of ebd'"'"'s bin/.\n\na              ebd 2222222  %s' "$a2")
+want=$(printf '# Copies of skinkit'"'"'s dev-tools.\n\na              skinkit 2222222  %s' "$a2")
 [[ $(cat Buildingway.Tools/Scripts/SOURCES) == "$want" ]] || { fail "SOURCES after sync:"; cat Buildingway.Tools/Scripts/SOURCES; }
 expect_rc 0 "$tool" check --latest "$mirror"
 
@@ -72,8 +79,13 @@ setup
 echo tampered > "$mirror/bin/a"
 expect_rc 1 "$tool" sync "$mirror"
 [[ $(cat Buildingway.Tools/Scripts/a) == a1 ]] || fail "sync copied a tampered file"
-grep -q "ebd $old  $b1" Buildingway.Tools/Scripts/SOURCES || fail "refused sync changed SOURCES"
+grep -q "skinkit $old  $b1" Buildingway.Tools/Scripts/SOURCES || fail "refused sync changed SOURCES"
 echo a2 > "$mirror/bin/a"
+
+# ebd's MANIFEST, from before skinkit published the mirror, is refused
+sed -i '1s/^skinkit /ebd /' "$mirror/MANIFEST"
+expect_rc 1 "$tool" check --latest "$mirror"
+grep -q "doesn't start with 'skinkit <commit>'" "$work/out" || fail "ebd MANIFEST not refused"
 
 echo 'not a manifest' > "$mirror/MANIFEST"
 expect_rc 1 "$tool" check --latest "$mirror"

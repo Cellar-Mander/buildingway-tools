@@ -2,7 +2,7 @@ using System.Reflection;
 
 namespace Buildingway.Tools;
 
-/// <summary>Runs one of ebd's Python tools, embedded in this assembly, with python3.</summary>
+/// <summary>Runs one of skinkit's dev-tools Python tools, embedded in this assembly, with python3.</summary>
 internal static class Python
 {
     public static int Run(string script, string[] args)

@@ -90,8 +90,8 @@ jobs:
         path: ${{ runner.temp }}/revert-check.json
         if-no-files-found: ignore
 
-  # Each copied ebd script must match the SHA-256 Scripts/SOURCES pins; ebd-sync.yml compares
-  # with ebd's latest
+  # Each copied script must match the SHA-256 Scripts/SOURCES pins; ebd-sync.yml compares
+  # with skinkit's latest, through the ebd-scripts mirror
   ebd-scripts:
     runs-on: ubuntu-latest
 
