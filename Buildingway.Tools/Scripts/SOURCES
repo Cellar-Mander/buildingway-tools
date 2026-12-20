@@ -1,4 +1,4 @@
-# Copies of Cellar-Mander/ebd's bin/, through the public mirror Cellar-Mander/ebd-scripts; change them in ebd, not here.
-# Each line: script, the ebd commit it was copied at, its SHA-256. .github/scripts/ebd-scripts checks and syncs them.
-revert-check   ebd 12b30c5  adc9452abf8faa1c033818943a66a22648b2f5e5377f327b8a1db45d2633a9f6
-mutant-triage  ebd 12b30c5  2e4eb0b90da74ebb1a199f286cd857b20996fc98903f124f6b57775e8cce929e
+# Copies of Cellar-Mander/skinkit's plugins/dev-tools/bin, through the public mirror Cellar-Mander/ebd-scripts; change them in skinkit, not here.
+# Each line: script, the skinkit commit it was copied at, its SHA-256. .github/scripts/ebd-scripts checks and syncs them.
+revert-check   skinkit 0eacd04  adc9452abf8faa1c033818943a66a22648b2f5e5377f327b8a1db45d2633a9f6
+mutant-triage  skinkit 0eacd04  2f60b002517003dfabd9b3501c3b8cdf8e32fa93e9ae12df15e5df99ec8607e9

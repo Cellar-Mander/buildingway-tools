@@ -23,7 +23,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- ebd's Python tools, run with python3; see Scripts/SOURCES -->
+    <!-- skinkit's dev-tools Python tools, run with python3; see Scripts/SOURCES -->
     <EmbeddedResource Include="Scripts\revert-check" LogicalName="revert-check" />
     <EmbeddedResource Include="Scripts\mutant-triage" LogicalName="mutant-triage" />
     <None Include="..\README.md" Pack="true" PackagePath="\" />
