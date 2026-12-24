@@ -26,7 +26,10 @@ public sealed class SetupRepoTests : IDisposable
     private static JsonNode Fixture(string name) =>
         JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "setup-repo", name)))!;
 
-    /// <summary>say-my-name's live settings, which the standard was taken from: the ruleset on 2026-12-06, the rest on 2026-11-06.</summary>
+    /// <summary>
+    /// say-my-name's live settings, which the standard was taken from: the ruleset on 2026-12-06, the rest on
+    /// 2026-11-06. One edit: its strict_required_status_checks_policy was still true; the standard has jaunt's false.
+    /// </summary>
     private static Dictionary<string, JsonNode> SayMyName() => new()
     {
         [$"repos/{Repo}/rulesets?per_page=100"] = Fixture("rulesets.json"),

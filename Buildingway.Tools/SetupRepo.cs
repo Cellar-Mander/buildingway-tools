@@ -139,7 +139,8 @@ internal sealed class SetupRepo(IGitHub github, string repo, TextWriter output, 
                 ["type"] = "required_status_checks",
                 ["parameters"] = new JsonObject
                 {
-                    ["strict_required_status_checks_policy"] = true,
+                    // A PR may merge while its branch is behind main: updating it would cost a CI run per merge
+                    ["strict_required_status_checks_policy"] = false,
                     ["do_not_enforce_on_create"] = false,
                     ["required_status_checks"] = new JsonArray([.. RequiredChecks.Select(c =>
                         (JsonNode)new JsonObject { ["context"] = c, ["integration_id"] = ActionsAppId })]),
