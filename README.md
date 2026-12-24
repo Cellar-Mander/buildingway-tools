@@ -6,7 +6,7 @@ name, so nothing in the tool is specific to one plugin.
 
 | Command | Does |
 |---|---|
-| `dev-plugin deploy [task-ref]` | Builds the plugin (Debug, x64), claims the one in-game dev folder and copies the build in |
+| `dev-plugin deploy [task-ref]` | Checks that the code was tested ([below](#before-a-deploy)), builds the plugin (Debug, x64), claims the one in-game dev folder and copies the build in |
 | `dev-plugin status` | Shows which checkout, branch and commit hold the dev folder |
 | `dev-plugin release [--force]` | Frees the dev folder (`--force`: even if another checkout holds it) |
 | `release prepare <version>` | Makes the release-prep PR: sets `<Version>`, dates the CHANGELOG, builds, tests |
@@ -86,6 +86,22 @@ overwrite a build under test. The claim is a `.claim` folder there (created atom
 `info` file. The folder is `%APPDATA%\XIVLauncher\devPlugins\<Name>` on Windows and
 `~/.xlcore/devPlugins/<Name>` elsewhere; set `<NAME>_DEV_DIR` (the plugin name upper-cased, e.g.
 `SAYMYNAME_DEV_DIR`) to use another.
+
+### Before a deploy
+
+`deploy` stops before it builds when the code hasn't been tested, and says what to do:
+
+| State of the checkout | `deploy` goes ahead |
+|---|---|
+| Code that isn't pushed, or that CI has no build or test job for | with `--tested "<what you ran>"`, which the claim records |
+| Pushed, and CI's build and tests are running or didn't pass | with `--without-ci` |
+| Pushed, and they passed | as is |
+
+Markdown, `.github/`, `.claude/` and untracked files outside the projects' folders (except build
+files at the root, such as `Directory.Build.props`) don't count as code. CI's build and test jobs
+are those named `build` or `test`, or `<caller's job> / build` or `/ test` from a reusable
+workflow; other jobs, such as revert-check and mutation, are ignored. The result comes from `gh`;
+when that fails, `deploy` warns and goes on.
 
 ### Releases
 

@@ -34,6 +34,9 @@ internal sealed class PluginRepo : IDisposable
         Git.Output("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", message);
     }
 
+    /// <summary>Makes origin/&lt;branch&gt; name the current commit, as after a push or fetch.</summary>
+    public void Push(string branch) => Git.Output("update-ref", $"refs/remotes/origin/{branch}", "HEAD");
+
     public string Top { get; }
 
     public Git Git { get; }

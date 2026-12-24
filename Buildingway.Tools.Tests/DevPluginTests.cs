@@ -187,13 +187,31 @@ public sealed class DevPluginTests : IDisposable
             }
         }
 
-        public (int Code, string Output) TryOutput(string file, params string[] args) =>
-            throw new InvalidOperationException($"Unexpected command: {file} {string.Join(' ', args)}");
+        /// <summary>What gh prints for CI's jobs: name, status and conclusion, tab-separated.</summary>
+        public string Jobs { get; set; } = "test / test\tcompleted\tsuccess";
+
+        /// <summary>gh's exit code, or null when it isn't installed.</summary>
+        public int? GhExitCode { get; set; } = 0;
+
+        /// <summary>The API path of each gh call.</summary>
+        public List<string> Asked { get; } = [];
+
+        public (int Code, string Output) TryOutput(string file, params string[] args)
+        {
+            Assert.Equal(("gh", "api", "-q"), (file, args[0], args[2]));
+            Assert.Contains(".check_runs[]", args[3]);
+            Asked.Add(args[1]);
+            return (GhExitCode ?? throw new ToolException("Couldn't start gh"), Jobs);
+        }
     }
 
     [Theory]
     [InlineData]
     [InlineData("deploy", "e9dfe430", "extra")]
+    [InlineData("deploy", "--tested")]
+    [InlineData("deploy", "--tested", " ")]
+    [InlineData("deploy", "--tested", "--without-ci")]
+    [InlineData("deploy", "--force")]
     [InlineData("status", "now")]
     [InlineData("release", "-f")]
     [InlineData("release", "--force", "now")]
@@ -210,7 +228,10 @@ public sealed class DevPluginTests : IDisposable
         Assert.Equal("", output.ToString());
         Assert.Equal(
             $"""
-            Usage: dotnet buildingway dev-plugin deploy [task-ref]   build, claim the dev folder and copy the plugin in
+            Usage: dotnet buildingway dev-plugin deploy [task-ref] [--tested <what>] [--without-ci]
+                                                                     build, claim the dev folder and copy the plugin in
+                     --tested <what>   the tests run here, for code CI hasn't checked
+                     --without-ci      the user wants it although CI is running or failed
                    dotnet buildingway dev-plugin status              show who holds the dev folder
                    dotnet buildingway dev-plugin release [--force]   free the dev folder (--force: even if another checkout holds it)
 
@@ -230,6 +251,7 @@ public sealed class DevPluginTests : IDisposable
         // As a plugin repo does, so the build output doesn't count as an uncommitted change
         File.WriteAllText(Path.Combine(repo.Top, ".gitignore"), "bin/\n");
         repo.Commit("Ignore build output");
+        repo.Push("main");
         var commit = repo.Git.Output("rev-parse", "--short", "HEAD");
 
         Assert.Equal(0, task is null ? Run(repo, "deploy") : Run(repo, "deploy", task));
@@ -248,6 +270,7 @@ public sealed class DevPluginTests : IDisposable
     {
         // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
         using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
         dotnet.Fails = true;
 
         Assert.Throws<InvalidOperationException>(() => Run(repo, "deploy"));
@@ -261,6 +284,7 @@ public sealed class DevPluginTests : IDisposable
     {
         // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
         using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
         Run(repo, "deploy");
         output.GetStringBuilder().Clear();
 
@@ -295,13 +319,23 @@ public sealed class DevPluginTests : IDisposable
 
         Assert.Equal(
             $"branch=main\ncommit={commit}\ntask=e9dfe430\ndeployed=2026-11-05T19:00:07+01:00\n",
-            DevPlugin.ClaimDetails(repo.Git, "e9dfe430", now));
+            DevPlugin.ClaimDetails(repo.Git, new("e9dfe430"), now));
 
         repo.Git.Output("switch", "-q", "-c", "feature");
         File.WriteAllText(Path.Combine(repo.Top, "MyPlugin", "Plugin.cs"), "// edit");
         Assert.Equal(
             $"branch=feature\ncommit={commit} (uncommitted changes)\ntask=\ndeployed=2026-11-05T19:00:07+01:00\n",
-            DevPlugin.ClaimDetails(repo.Git, "", now));
+            DevPlugin.ClaimDetails(repo.Git, new(), now));
+    }
+
+    [Fact]
+    public void WhatWasTestedIsOneClaimLine()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+
+        var details = DevPlugin.ClaimDetails(repo.Git, new(Tested: "Core tests\ncheckout=/repo/b"), DateTimeOffset.Now);
+
+        Assert.EndsWith("\ntested=Core tests checkout=/repo/b\n", details);
     }
 
     [Fact]
@@ -366,5 +400,260 @@ public sealed class DevPluginTests : IDisposable
         {
             Environment.SetEnvironmentVariable("DEVDIRPROBE_DEV_DIR", null);
         }
+    }
+
+    private void AssertRefused(PluginRepo repo, string message, params string[] args)
+    {
+        Assert.Equal(1, Run(repo, ["deploy", .. args]));
+        Assert.Contains(message, error.ToString().ReplaceLineEndings("\n"));
+        Assert.Empty(dotnet.Ran);
+        Assert.False(Directory.Exists(DevDir));
+        error.GetStringBuilder().Clear();
+    }
+
+    private void AssertDeploys(PluginRepo repo, params string[] args)
+    {
+        Assert.Equal(0, Run(repo, ["deploy", .. args]));
+        Assert.Single(dotnet.Ran);
+        Assert.Equal("plugin", File.ReadAllText(Path.Combine(DevDir, "MyPlugin.dll")));
+    }
+
+    private static void Write(PluginRepo repo, string path, string text = "x")
+    {
+        var full = Path.Combine(repo.Top, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllText(full, text);
+    }
+
+    [Theory]
+    [InlineData("untracked")]
+    [InlineData("staged")]
+    [InlineData("committed")]
+    public void UnpushedCodeNeedsToSayWhatWasTested(string how)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        repo.Git.Output("switch", "-q", "-c", "feature");
+        Write(repo, "MyPlugin/New.cs");
+        if (how == "staged")
+        {
+            repo.Git.Output("add", ".");
+        }
+        else if (how == "committed")
+        {
+            repo.Commit("New");
+        }
+
+        AssertRefused(repo, "which isn't pushed:\n  MyPlugin/New.cs\nRun the tests");
+        AssertRefused(repo, "MyPlugin/New.cs", "--without-ci");
+        Assert.Empty(dotnet.Asked);
+        AssertDeploys(repo, "e9dfe430", "--tested", "MyPlugin.Core.Tests");
+        Assert.Contains("task=e9dfe430\n", File.ReadAllText(Info));
+        Assert.EndsWith("\ntested=MyPlugin.Core.Tests\n", File.ReadAllText(Info));
+    }
+
+    [Fact]
+    public void ALongListOfUnpushedFilesIsCut()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        for (var i = 1; i <= 5; i++)
+        {
+            Write(repo, $"MyPlugin/{i}.cs");
+        }
+        AssertRefused(repo, "  MyPlugin/5.cs\nRun");
+        Write(repo, "MyPlugin/6.cs");
+        AssertRefused(repo, "  MyPlugin/5.cs\n  and 1 more\nRun");
+    }
+
+    [Fact]
+    public void FilesNoBuildReadsDontCount()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        Write(repo, "docs/design.md");
+        Write(repo, "MyPlugin/README.MD");
+        Write(repo, ".github/workflows/test.yml");
+        Write(repo, ".claude/checks");
+        repo.Commit("Docs");
+        // Untracked and in no project's folder
+        Write(repo, "notes.txt");
+        Write(repo, "scratch/try.cs");
+
+        AssertDeploys(repo);
+    }
+
+    [Fact]
+    public void ARepoWithNothingOnOriginNeedsToSayWhatWasTested()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+
+        AssertRefused(repo, "nothing here is pushed to origin");
+        AssertDeploys(repo, "--tested", "all of it");
+    }
+
+    // CI is asked about the pushed commit, not about unpushed documentation on top of it or
+    // about newer commits on origin
+    [Theory]
+    [InlineData("main", "main")]
+    [InlineData("feature", "feature")]
+    [InlineData("feature", "main")] // a branch that isn't on origin, with nothing of its own but documentation
+    [InlineData("", "main")]        // a detached HEAD
+    public void CiIsAskedAboutTheNewestPushedCommit(string branch, string pushedAs)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        repo.Git.Output(branch.Length > 0 ? ["switch", "-q", "-C", branch] : ["switch", "-q", "--detach"]);
+        Write(repo, "MyPlugin/Pushed.cs");
+        repo.Commit("Pushed");
+        repo.Push(pushedAs);
+        var pushed = repo.Git.Output("rev-parse", "HEAD");
+        Write(repo, "docs/more.md");
+        repo.Commit("More");
+
+        AssertDeploys(repo);
+
+        Assert.Equal([$"repos/{{owner}}/{{repo}}/commits/{pushed}/check-runs?per_page=100"], dotnet.Asked);
+    }
+
+    [Theory]
+    [InlineData("Directory.Build.props")]
+    [InlineData("Directory.Build.targets")]
+    [InlineData("global.json")]
+    [InlineData("nuget.config")]
+    [InlineData("libs/Core/src/New.cs")]
+    public void UntrackedFilesTheBuildReadsCount(string path)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        Write(repo, "libs/Core/Core.csproj", "<Project />");
+        repo.Commit("Core");
+        repo.Push("main");
+        Write(repo, path);
+
+        AssertRefused(repo, $"\n  {path}\n");
+    }
+
+    [Fact]
+    public void AMergedBranchMovedOnToMainIsMainsCode()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("feature");
+        repo.Git.Output("switch", "-q", "-c", "feature");
+        Write(repo, "MyPlugin/OnMain.cs");
+        repo.Commit("On main");
+        repo.Push("main");
+
+        AssertDeploys(repo);
+
+        Assert.Contains(repo.Git.Output("rev-parse", "HEAD"), Assert.Single(dotnet.Asked));
+    }
+
+    [Fact]
+    public void ACheckoutBehindOriginHasNothingUnpushed()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        var here = repo.Git.Output("rev-parse", "HEAD");
+        Write(repo, "MyPlugin/Newer.cs");
+        repo.Commit("Newer");
+        repo.Push("main");
+        repo.Git.Output("reset", "-q", "--hard", here);
+
+        AssertDeploys(repo);
+
+        Assert.Contains(here, Assert.Single(dotnet.Asked));
+    }
+
+    [Theory]
+    [InlineData("in_progress", "", "CI is still running for {0}: test / test.")]
+    [InlineData("queued", "", "CI is still running for {0}: test / test.")]
+    [InlineData("completed", "failure", "CI didn't pass for {0}: test / test (failure).")]
+    [InlineData("completed", "cancelled", "CI didn't pass for {0}: test / test (cancelled).")]
+    public void CiThatHasntPassedNeedsTheUsersWord(string status, string conclusion, string message)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = $"pr-build / build\tcompleted\tsuccess\ntest / test\t{status}\t{conclusion}";
+        message = string.Format(null, message, repo.Git.Output("rev-parse", "HEAD")[..7]);
+
+        AssertRefused(repo, message);
+        // Local tests aren't the user's word
+        AssertRefused(repo, message, "--tested", "MyPlugin.Core.Tests");
+        AssertDeploys(repo, "--without-ci");
+    }
+
+    [Fact]
+    public void AFailedJobIsNamedWhileAnotherStillRuns()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = "test\tin_progress\t\nbuild\tcompleted\tfailure";
+
+        AssertRefused(repo, "build (failure).\nTell the user.");
+    }
+
+    [Theory]
+    [InlineData("test\tcompleted\tfailure\nbuild\tcompleted\tcancelled", ": test (failure), build (cancelled).\nTell the user.")]
+    [InlineData("test\tin_progress\t\nbuild\tqueued\t", ": test, build.\nAsk the user whether to deploy now or wait.")]
+    public void SeveralJobsAreListed(string jobs, string message)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = jobs;
+
+        AssertRefused(repo, message);
+    }
+
+    // The advisory revert-check fails the Tests workflow's run when every test passed
+    [Fact]
+    public void OnlyTheBuildAndTestJobsCount()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = "test / revert-check\tcompleted\tfailure\nmutation / mutation\tin_progress\t\ntest / test\tcompleted\tsuccess\npr-build / build\tcompleted\tskipped";
+
+        AssertDeploys(repo);
+        Assert.Equal("", error.ToString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("lint / zizmor\tcompleted\tsuccess")]
+    [InlineData("test / test\tcompleted\tskipped")]
+    public void ACommitCiNeverTestedNeedsToSayWhatWasTested(string jobs)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = jobs;
+
+        AssertRefused(repo, "CI has no build or test job");
+        AssertRefused(repo, "CI has no build or test job", "--without-ci");
+        AssertDeploys(repo, "--tested", "MyPlugin.Core.Tests");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(null)]
+    public void AFailingGhWarnsAndDeploys(int? exitCode)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.GhExitCode = exitCode;
+
+        AssertDeploys(repo);
+        Assert.StartsWith("Warning: couldn't read CI's result", error.ToString());
+    }
+
+    [Fact]
+    public void AnotherCheckoutsClaimIsReportedBeforeAnyCheckOrBuild()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        From("/repo/other").Deploy(Build, "MyPlugin", Details);
+
+        Assert.Equal(1, Run(repo, "deploy"));
+
+        Assert.StartsWith("Refusing to deploy: another checkout", error.ToString());
+        Assert.DoesNotContain("Not deployed", error.ToString());
+        Assert.Empty(dotnet.Ran);
+        Assert.Empty(dotnet.Asked);
     }
 }
