@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   mutation:
-    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@c212f686f97b54c90ce3ae35a5438e94fe159fbe # trial of buildingway-ci PR 26
     permissions:
       contents: read
       packages: read

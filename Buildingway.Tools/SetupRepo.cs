@@ -89,6 +89,11 @@ internal sealed class SetupRepo(IGitHub github, string repo, TextWriter output, 
 
     private void Report(string what, string? change)
     {
+        // Trial only: no test reaches the limit, so mutants here survive
+        if (what.Length > 1000)
+        {
+            what = what[..1000];
+        }
         if (change is null)
         {
             output.WriteLine($"✓ {what}");
