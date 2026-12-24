@@ -1,0 +1,22 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  # The release workflow dispatches this for its repo.json PR, which can't trigger it otherwise
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read  # Buildingway.Build and Buildingway.Tools from GitHub Packages
+
+jobs:
+
+  # Only the game-independent projects; the plugin itself needs a Dalamud install to build.
+  # Its revert-check job informs only: keep it out of required checks.
+  test:
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/test.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
+    with:
+      test-project: SayMyName.Core.Tests
