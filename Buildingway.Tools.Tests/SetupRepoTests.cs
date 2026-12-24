@@ -26,7 +26,7 @@ public sealed class SetupRepoTests : IDisposable
     private static JsonNode Fixture(string name) =>
         JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "setup-repo", name)))!;
 
-    /// <summary>say-my-name's live settings on 2026-11-06, which the standard was taken from.</summary>
+    /// <summary>say-my-name's live settings, which the standard was taken from: the ruleset on 2026-12-06, the rest on 2026-11-06.</summary>
     private static Dictionary<string, JsonNode> SayMyName() => new()
     {
         [$"repos/{Repo}/rulesets?per_page=100"] = Fixture("rulesets.json"),
@@ -111,8 +111,8 @@ public sealed class SetupRepoTests : IDisposable
         return jobs;
     }
 
-    // callers/ is say-my-name's workflows and buildingway-ci/ the v0.11.0 ones they call; copy both again
-    // when a job is renamed
+    // callers/ is a copy of say-my-name's workflows and buildingway-ci/ of the v0.11.0 ones they call. A rename in
+    // those repos shows up here only once they are copied again
     [Fact]
     public void EachRequiredCheckIsOneThePluginReposWorkflowsReport()
     {
