@@ -105,17 +105,18 @@ public sealed class StrykerTests
     }
 
     [Theory]
-    [InlineData(4 * GiB, 2)]
-    [InlineData(GiB, 1)]
-    public void TheConfigFilesConcurrencyIsLoweredToWhatFits(long available, int fits)
+    [InlineData(4, 12, 4 * GiB, 2)]
+    [InlineData(4, 12, GiB, 1)]
+    [InlineData(10, 4, 8 * GiB, 5)] // what fits, not half the cores
+    public void TheConfigFilesConcurrencyIsLoweredToWhatFits(int set, int cores, long available, int fits)
     {
-        var plan = Stryker.Size(["-m", "x"], 12, available, 768 * MiB, new(4, "stryker-config.json"));
+        var plan = Stryker.Size(["-m", "x"], cores, available, 768 * MiB, new(set, "stryker-config.json"));
 
         Assert.Equal(["-m", "x", "--concurrency", $"{fits}"], plan.Args);
         Assert.Equal(fits, plan.Concurrency);
         Assert.StartsWith(
-            $"Stryker: concurrency {fits}, lowered from the 4 stryker-config.json sets: {available / 2 / MiB} MiB holds {fits} at 768 MiB per runner; ",
-            Stryker.Summary(plan, 12, available, 768 * MiB, null));
+            $"Stryker: concurrency {fits}, lowered from the {set} stryker-config.json sets: {available / 2 / MiB} MiB holds {fits} at 768 MiB per runner; ",
+            Stryker.Summary(plan, cores, available, 768 * MiB, null));
     }
 
     /// <summary>ConfiguredConcurrency in a folder with these files.</summary>
@@ -179,12 +180,10 @@ public sealed class StrykerTests
         Assert.Equal(new(4, "stryker-config.json"), Configured([arg], [], ("stryker-config.json", Json("4")), ("ci.json", Json("2"))));
     }
 
-    [Theory]
-    [InlineData("-f")]
-    [InlineData("-f=")]
-    public void AConfigOptionWithoutAValueNamesNothing(string arg)
+    [Fact]
+    public void AnEmptyConfigOptionNamesNothing()
     {
-        Assert.Null(Configured([arg], [], ("stryker-config.json", Json("4"))));
+        Assert.Null(Configured(["-f="], [], ("stryker-config.json", Json("4"))));
     }
 
     [Fact]

@@ -113,9 +113,9 @@ internal static partial class Stryker
         {
             foreach (var option in (string[])["-f", "--config-file"])
             {
-                if (args[i] == option)
+                if (args[i] == option && i + 1 < args.Length)
                 {
-                    return i + 1 < args.Length ? args[i + 1] : "";
+                    return args[i + 1];
                 }
                 if (args[i].StartsWith(option + "=", StringComparison.Ordinal) || args[i].StartsWith(option + ":", StringComparison.Ordinal))
                 {

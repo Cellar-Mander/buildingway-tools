@@ -60,7 +60,7 @@ internal static partial class StrykerQueue
         {
             return null;
         }
-        while (pid > 0 && ReadStat(proc, pid) is var (parent, start))
+        while (ReadStat(proc, pid) is var (parent, start))
         {
             // The start time tells a holder from a later process with its pid
             if (running.TryGetValue((pid, start), out var ticket))
@@ -79,7 +79,7 @@ internal static partial class StrykerQueue
         {
             return found;
         }
-        foreach (var file in Directory.EnumerateFiles(folder, "*.json"))
+        foreach (var file in Directory.EnumerateFiles(folder))
         {
             try
             {
@@ -111,12 +111,13 @@ internal static partial class StrykerQueue
         }
         catch (IOException)
         {
-            return null;
+            // Gone, or the walk went past the first process
         }
+        return null;
     }
 
     private static string? FindOnPath(string? path) =>
-        (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        path?.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(folder => Path.Combine(folder, "run-guard"))
             .FirstOrDefault(File.Exists);
 
