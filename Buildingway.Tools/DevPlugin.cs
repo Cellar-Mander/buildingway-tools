@@ -36,7 +36,7 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
     public static int Run(string[] args) =>
         Run(args, Git.FromCurrentDirectory, ShellCommands.Instance, DefaultDevDir, Console.Out, Console.Error);
 
-    /// <param name="commands">Runs dotnet to build the plugin.</param>
+    /// <param name="commands">Runs dotnet to build the plugin and gh to read CI's results.</param>
     /// <param name="findDevDir">The plugin's dev folder.</param>
     public static int Run(string[] args, Func<Git> findGit, ICommands commands, Func<PluginProject, string> findDevDir, TextWriter output, TextWriter error)
     {
@@ -45,10 +45,18 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
         var dev = new DevPlugin(findDevDir(plugin), git.Top, output, error);
         switch (args)
         {
-            case ["deploy"]:
-            case ["deploy", _]:
+            case ["deploy", .. var rest] when DeployOptions.Parse(rest) is { } options:
+                // Before the checks, so nobody runs tests for a deploy that would be refused anyway
+                if (dev.ClaimedElsewhere())
+                {
+                    return dev.RefuseDeploy();
+                }
+                if (!new DeployCheck(git, commands, error).Passes(options.Tested, options.WithoutCi))
+                {
+                    return 1;
+                }
                 var built = Build(plugin, commands);
-                return dev.Deploy(built, plugin.Name, ClaimDetails(git, args.ElementAtOrDefault(1) ?? "", DateTimeOffset.Now));
+                return dev.Deploy(built, plugin.Name, ClaimDetails(git, options, DateTimeOffset.Now));
             case ["status"]:
                 dev.Status();
                 return 0;
@@ -58,13 +66,44 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
                 return dev.Release(force: true);
             default:
                 error.WriteLine($"""
-                    Usage: dotnet buildingway dev-plugin deploy [task-ref]   build, claim the dev folder and copy the plugin in
+                    Usage: dotnet buildingway dev-plugin deploy [task-ref] [--tested <what>] [--without-ci]
+                                                                             build, claim the dev folder and copy the plugin in
+                             --tested <what>   the tests run here, for code CI hasn't checked
+                             --without-ci      the user wants it although CI is running or failed
                            dotnet buildingway dev-plugin status              show who holds the dev folder
                            dotnet buildingway dev-plugin release [--force]   free the dev folder (--force: even if another checkout holds it)
 
                     Dev folder: {dev.DevDir} (set {plugin.DevDirVariable} to change)
                     """);
                 return 2;
+        }
+    }
+
+    /// <summary>The arguments after "deploy".</summary>
+    internal sealed record DeployOptions(string Task = "", string? Tested = null, bool WithoutCi = false)
+    {
+        /// <summary>The options, or null when the arguments aren't valid.</summary>
+        public static DeployOptions? Parse(string[] args)
+        {
+            var options = new DeployOptions();
+            for (var i = 0; i < args.Length; i++)
+            {
+                switch (args[i])
+                {
+                    case "--without-ci":
+                        options = options with { WithoutCi = true };
+                        break;
+                    case "--tested" when i + 1 < args.Length && !string.IsNullOrWhiteSpace(args[i + 1]) && !args[i + 1].StartsWith("--", StringComparison.Ordinal):
+                        options = options with { Tested = args[++i] };
+                        break;
+                    case var task when options.Task.Length == 0 && !task.StartsWith('-'):
+                        options = options with { Task = task };
+                        break;
+                    default:
+                        return null;
+                }
+            }
+            return options;
         }
     }
 
@@ -85,7 +124,7 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
         (["build", plugin.CsprojPath, "-c", "Debug", "-p:Platform=x64", "--nologo", "-v", "q"],
          Path.Combine(plugin.Top, plugin.Dir, "bin", "x64", "Debug"));
 
-    public static string ClaimDetails(Git git, string task, DateTimeOffset now)
+    public static string ClaimDetails(Git git, DeployOptions options, DateTimeOffset now)
     {
         var commit = git.Output("rev-parse", "--short", "HEAD");
         if (git.IsDirty())
@@ -93,7 +132,9 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
             commit += " (uncommitted changes)";
         }
         var branch = git.Output("branch", "--show-current");
-        return $"branch={branch}\ncommit={commit}\ntask={task}\ndeployed={now:yyyy-MM-ddTHH:mm:sszzz}\n";
+        var details = $"branch={branch}\ncommit={commit}\ntask={options.Task}\ndeployed={now:yyyy-MM-ddTHH:mm:sszzz}\n";
+        // One line, so it can't pass for another claim line such as checkout=
+        return options.Tested is null ? details : details + $"tested={options.Tested.ReplaceLineEndings(" ")}\n";
     }
 
     /// <summary>Claims the dev folder and copies the build in; refuses if another checkout holds it.</summary>
@@ -103,10 +144,7 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
         Directory.CreateDirectory(devDir);
         if (!TryCreateClaim() && !ClaimedHere())
         {
-            error.WriteLine("Refusing to deploy: another checkout is testing in the dev folder.");
-            PrintClaim(error);
-            error.WriteLine("Ask whoever holds it to run 'dotnet buildingway dev-plugin release' when they're done.");
-            return 1;
+            return RefuseDeploy();
         }
         // LF and no BOM, so the earlier bash and PowerShell scripts can read it too
         File.WriteAllText(ClaimInfo, $"checkout={checkout}\n{details}");
@@ -134,6 +172,16 @@ internal sealed class DevPlugin(string devDir, string checkout, TextWriter outpu
         output.WriteLine($"Deployed to {devDir}:");
         PrintClaim(output);
         return 0;
+    }
+
+    private bool ClaimedElsewhere() => Directory.Exists(Claim) && !ClaimedHere();
+
+    private int RefuseDeploy()
+    {
+        error.WriteLine("Refusing to deploy: another checkout is testing in the dev folder.");
+        PrintClaim(error);
+        error.WriteLine("Ask whoever holds it to run 'dotnet buildingway dev-plugin release' when they're done.");
+        return 1;
     }
 
     public void Status()
