@@ -115,22 +115,25 @@ needs `git` and `gh`. `prepare` builds the one `.slnx` or `.sln` at the root and
 `setup-repo` brings a plugin repo to the shared standard, changing only what differs, so re-run
 it after updating the tool to carry a changed standard to existing repos. `--check` only reports,
 and exits 1 if anything would change. It needs `gh` logged in with admin rights on the repo, and
-takes the repo and name from the csproj (`--repo owner/name` and `--name` for a repo without one
-yet).
+takes the repo from the csproj (`--repo owner/name` for a repo without one yet).
 
 - GitHub: the "Protect Main" ruleset on `main` (PRs only, no deletion or force push, buildingway-ci's
   checks required), merge settings, a read-only Actions token that may open PRs (for the release's
   `repo.json` PR), and the `no-changelog` and `mutation` labels the shared workflows read. Settings
   that differ are overwritten.
 - Local, kept off the remote through `.git/info/exclude`: `.claude/checks` and `.worktreeinclude`,
-  created when missing and only reported when they differ.
+  created when missing and only reported when they differ. `.claude/checks` configures the
+  maintainer's local checks (the `dev-tools` plugin in skinkit, a private repo). It names no build,
+  test, format, revert-check or mutation command, since CI runs those: only `spec=`, the design doc
+  `mutant-triage` checks behaviour against, and `ci_runs=`, the steps to leave to CI.
 
 ### Stryker limits
 
 `stryker` runs `dotnet stryker [args]` (the repo's own Stryker tool) so that a mutant that
 allocates in a loop, such as one that removes the loop's increment, can't take the machine down.
-`setup-repo`'s `mutation_run` and `mutation_rerun` use it; in a repo set up before, `setup-repo`
-reports `.claude/checks` as differing, so change those two lines or delete the file and re-run.
+`setup-repo` writes no `mutation_run=` or `mutation_rerun=`, since CI mutates the lines a PR changes. To
+use `mutant-triage run` or `rerun` locally, set them in `.claude/checks` to commands that go through
+`dotnet buildingway stryker`.
 
 - **Concurrency**: unless the args give `--concurrency`/`-c`, it passes
   `--concurrency N`, N = max(1, min(logical cores / 2, ceiling / 768 MiB)). This overrides a

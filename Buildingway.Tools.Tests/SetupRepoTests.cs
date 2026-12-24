@@ -50,7 +50,7 @@ public sealed class SetupRepoTests : IDisposable
         [$"repos/{Repo}/labels?per_page=100"] = JsonNode.Parse("""[{"name":"bug","color":"d73a4a","description":"Something isn't working"}]""")!,
     };
 
-    private SetupRepo Setup(FakeGitHub github, bool check = false) => new(github, Repo, "SayMyName", output, check);
+    private SetupRepo Setup(FakeGitHub github, bool check = false) => new(github, Repo, output, check);
 
     [Fact]
     public void SayMyNameAlreadyMatchesTheStandard()
@@ -300,60 +300,28 @@ public sealed class SetupRepoTests : IDisposable
         Assert.Equal(first, File.ReadAllText(Exclude));
         Assert.Equal("✓ .claude/checks\n✓ .worktreeinclude\n✓ git-excluded local files\n", output.ToString().ReplaceLineEndings("\n"));
         Assert.Contains(".claude/checks", File.ReadAllText(Path.Combine(Checkout, ".worktreeinclude")));
-        var checks = File.ReadAllText(Path.Combine(Checkout, ".claude", "checks"));
-        Assert.Contains("stop=dotnet build SayMyName.slnx", checks);
-        Assert.Contains("--mutate \"**/{name}\"", checks);
-        // Stryker runs capped to the machine, never bare
-        Assert.Contains("mutation_run=cd SayMyName.Core.Tests && dotnet buildingway stryker\n", checks);
-        Assert.Contains("mutation_rerun=cd SayMyName.Core.Tests && dotnet buildingway stryker --mutate \"**/{name}\"\n", checks);
-        Assert.DoesNotContain("&& dotnet stryker", checks);
         Assert.Equal(["# git's default comment", ".claude/worktrees/", "", "# Local dev-process files, kept off the remote (buildingway setup-repo)", ".claude/", ".worktreeinclude"],
             File.ReadAllLines(Exclude));
     }
 
+    // The plugin repos' own files are checked against this text, so a change here has to reach them too
     [Fact]
-    public void TheBundledMutantTriageRunsTheWrittenMutationCommands()
+    public void TheChecksFileLeavesToCIWhatItRuns()
     {
-        var script = Path.Combine(root, "mutant-triage");
-        using (var resource = typeof(SetupRepo).Assembly.GetManifestResourceStream("mutant-triage")!)
-        using (var file = File.Create(script))
-        {
-            resource.CopyTo(file);
-        }
-        var commands = SetupRepo.LocalFiles("SayMyName")[0].Content.ReplaceLineEndings("\n").Split('\n')
-            .Where(l => l.StartsWith("mutation_run=", StringComparison.Ordinal) || l.StartsWith("mutation_rerun=", StringComparison.Ordinal))
-            .Select(l => l[(l.IndexOf('=') + 1)..])
-            .ToList();
-        Assert.Equal(2, commands.Count);
+        Directory.CreateDirectory(Checkout);
 
-        var python = Environment.GetEnvironmentVariable("BUILDINGWAY_PYTHON");
-        var start = new System.Diagnostics.ProcessStartInfo(string.IsNullOrEmpty(python) ? (OperatingSystem.IsWindows() ? "python" : "python3") : python)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add("""
-            import importlib.machinery, importlib.util, sys
-            loader = importlib.machinery.SourceFileLoader("mutant_triage", sys.argv[1])
-            mt = importlib.util.module_from_spec(importlib.util.spec_from_loader("mutant_triage", loader))
-            loader.exec_module(mt)
-            print(" ".join(str(mt.unguarded(c)) for c in sys.argv[2:]))
-            """);
-        start.ArgumentList.Add(script);
-        // Plain dotnet stryker shows the guard check is live
-        foreach (var command in commands.Append("cd SayMyName.Core.Tests && dotnet stryker"))
-        {
-            start.ArgumentList.Add(command);
-        }
-        start.Environment.Remove("CI");  // CI=true turns the guard off
-        using var process = System.Diagnostics.Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
-        process.WaitForExit();
+        Local();
 
-        Assert.True(process.ExitCode == 0, stderr);
-        Assert.Equal("False False True", stdout.Trim());
+        Assert.Equal(
+            """
+            # Read by skinkit's dev-tools plugin. No build, test, format, revert-check or mutation commands: CI (pr-build.yml, test.yml
+            # and mutation.yml) runs those, and running them here too would do the work twice (decision 10f576cf).
+            # The spec that mutant-triage checks behaviour against.
+            spec=docs/design.md
+            # CI runs these on every PR, so pre-pr leaves them out.
+            ci_runs=mutation revert-check
+
+            """.ReplaceLineEndings("\n"), File.ReadAllText(Path.Combine(Checkout, ".claude", "checks")).ReplaceLineEndings("\n"));
     }
 
     // git rev-parse prints Windows paths with forward slashes
@@ -430,8 +398,7 @@ public sealed class SetupRepoTests : IDisposable
     [InlineData("--force")]
     [InlineData("--check", "extra")]
     [InlineData("--repo")]
-    [InlineData("--check", "--name")]
-    [InlineData("--name", "SayMyName", "--repo")]
+    [InlineData("--check", "--repo")]
     public void BadArgumentsPrintUsageBeforeLookingAtTheCheckout(params string[] args)
     {
         // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
@@ -442,13 +409,13 @@ public sealed class SetupRepoTests : IDisposable
         Assert.Empty(github.Sent);
         Assert.Equal("", output.ToString());
         Assert.StartsWith(
-            "Usage: dotnet buildingway setup-repo [--check] [--repo owner/name] [--name PluginName]\n\n",
+            "Usage: dotnet buildingway setup-repo [--check] [--repo owner/name]\n\n",
             error.ToString().ReplaceLineEndings("\n"));
-        Assert.EndsWith("Repo and name come from the plugin's csproj (<RepoUrl>, file name) unless given.\n", error.ToString().ReplaceLineEndings("\n"));
+        Assert.EndsWith("The repo comes from the plugin's csproj (<RepoUrl>) unless given.\n", error.ToString().ReplaceLineEndings("\n"));
     }
 
     [Fact]
-    public void RepoAndNameComeFromThePluginProject()
+    public void TheRepoComesFromThePluginProject()
     {
         // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
         using var repo = new PluginRepo("SayMyName", $"https://github.com/{Repo}");
@@ -458,7 +425,7 @@ public sealed class SetupRepoTests : IDisposable
 
         // say-my-name's settings already match, so only the local files change
         Assert.Empty(github.Sent);
-        foreach (var (path, content) in SetupRepo.LocalFiles("SayMyName"))
+        foreach (var (path, content) in SetupRepo.LocalFiles)
         {
             Assert.Equal(content, File.ReadAllText(Path.Combine(repo.Top, path)));
         }
@@ -485,36 +452,13 @@ public sealed class SetupRepoTests : IDisposable
     }
 
     [Fact]
-    public void AGivenRepoWinsAndTheNameComesFromThePluginProject()
-    {
-        // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
-        // FakeGitHub knows only say-my-name, so using the csproj's repo would throw
-        using var repo = new PluginRepo("SayMyName", "https://github.com/Owner/other");
-
-        Assert.Equal(0, SetupRepo.Run(["--repo", Repo], () => repo.Git, new FakeGitHub(SayMyName()), output, error));
-
-        Assert.Equal(SetupRepo.LocalFiles("SayMyName")[0].Content, File.ReadAllText(Path.Combine(repo.Top, ".claude", "checks")));
-    }
-
-    [Fact]
-    public void AGivenNameWinsAndTheRepoComesFromThePluginProject()
-    {
-        // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
-        using var repo = new PluginRepo("Other", $"https://github.com/{Repo}");
-
-        Assert.Equal(0, SetupRepo.Run(["--name", "SayMyName"], () => repo.Git, new FakeGitHub(SayMyName()), output, error));
-
-        Assert.Equal(SetupRepo.LocalFiles("SayMyName")[0].Content, File.ReadAllText(Path.Combine(repo.Top, ".claude", "checks")));
-    }
-
-    [Fact]
-    public void GivenRepoAndNameNeedNoPluginProjectAndCheckChangesNothing()
+    public void AGivenRepoNeedsNoPluginProjectAndCheckChangesNothing()
     {
         // revert-check: not revert-sensitive (pins existing behaviour; the product change only adds the seams it calls)
         using var repo = new PluginRepo("Other", "https://github.com/Owner/other");
         File.Delete(Path.Combine(repo.Top, "Other", "Other.csproj"));
 
-        Assert.Equal(1, SetupRepo.Run(["--check", "--repo", Repo, "--name", "SayMyName"], () => repo.Git, new FakeGitHub(SayMyName()), output, error));
+        Assert.Equal(1, SetupRepo.Run(["--check", "--repo", Repo], () => repo.Git, new FakeGitHub(SayMyName()), output, error));
 
         Assert.False(File.Exists(Path.Combine(repo.Top, ".claude", "checks")));
         Assert.Contains("✗ .claude/checks: would create\n", output.ToString().ReplaceLineEndings("\n"));
