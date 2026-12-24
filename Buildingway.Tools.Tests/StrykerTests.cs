@@ -88,6 +88,180 @@ public sealed class StrykerTests
         Assert.False(Stryker.GivesConcurrency([arg, "8"]));
     }
 
+    [Theory]
+    [InlineData(4)] // fewer than the 6 the cores allow: not raised
+    [InlineData(8)] // more than half the cores, but it fits
+    [InlineData(10)] // 8 GiB / 768 MiB = 10
+    public void TheConfigFilesConcurrencyIsKeptWhenItFits(int concurrency)
+    {
+        string[] args = ["--mutate", "**/A.cs"];
+
+        var plan = Stryker.Size(args, 12, 16 * GiB, 768 * MiB, new(concurrency, "stryker-config.json"));
+
+        Assert.Equal(args, plan.Args);
+        Assert.Equal(concurrency, plan.Concurrency);
+        Assert.Equal(8 * GiB, plan.Ceiling);
+        Assert.StartsWith($"Stryker: concurrency {concurrency} from stryker-config.json; ", Stryker.Summary(plan, 12, 16 * GiB, 768 * MiB, null));
+    }
+
+    [Theory]
+    [InlineData(4 * GiB, 2)]
+    [InlineData(GiB, 1)]
+    public void TheConfigFilesConcurrencyIsLoweredToWhatFits(long available, int fits)
+    {
+        var plan = Stryker.Size(["-m", "x"], 12, available, 768 * MiB, new(4, "stryker-config.json"));
+
+        Assert.Equal(["-m", "x", "--concurrency", $"{fits}"], plan.Args);
+        Assert.Equal(fits, plan.Concurrency);
+        Assert.StartsWith(
+            $"Stryker: concurrency {fits}, lowered from the 4 stryker-config.json sets: {available / 2 / MiB} MiB holds {fits} at 768 MiB per runner; ",
+            Stryker.Summary(plan, 12, available, 768 * MiB, null));
+    }
+
+    /// <summary>ConfiguredConcurrency in a folder with these files.</summary>
+    private static Stryker.Configured? Configured(string[] args, List<string> warnings, params (string Name, string Text)[] files)
+    {
+        var folder = Directory.CreateTempSubdirectory("buildingway-stryker").FullName;
+        try
+        {
+            foreach (var (name, text) in files)
+            {
+                File.WriteAllText(Path.Combine(folder, name), text);
+            }
+            return Stryker.ConfiguredConcurrency(args, folder, warnings.Add);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static string Json(string concurrency) => $$"""{ "stryker-config": { "concurrency": {{concurrency}} } }""";
+
+    [Fact]
+    public void TheDefaultConfigFilesAreReadInStrykersOrder()
+    {
+        var warnings = new List<string>();
+        (string, string) json = ("stryker-config.json", Json("4"));
+        (string, string) yml = ("stryker-config.yml", "stryker-config:\n  concurrency: 5\n");
+        (string, string) yaml = ("stryker-config.yaml", "stryker-config:\n  concurrency: 6\n");
+
+        Assert.Equal(new(4, "stryker-config.json"), Configured([], warnings, json, yml, yaml));
+        Assert.Equal(new(5, "stryker-config.yml"), Configured([], warnings, yml, yaml));
+        Assert.Equal(new(6, "stryker-config.yaml"), Configured([], warnings, yaml));
+        Assert.Null(Configured([], warnings));
+        Assert.Empty(warnings);
+    }
+
+    [Theory]
+    [InlineData("-f", "ci.json")]
+    [InlineData("--config-file", "ci.json")]
+    [InlineData("-f=ci.json")]
+    [InlineData("-f:ci.json")]
+    [InlineData("--config-file=ci.json")]
+    [InlineData("--config-file:ci.json")]
+    public void TheNamedConfigFileWinsOverTheDefault(params string[] named)
+    {
+        var warnings = new List<string>();
+        (string, string)[] files = [("stryker-config.json", Json("4")), ("ci.json", Json("2"))];
+
+        Assert.Equal(new(2, "ci.json"), Configured(["-m", "x", .. named], warnings, files));
+        // Without the file Stryker.NET fails, so the default doesn't stand in
+        Assert.Null(Configured(["-m", "x", .. named], warnings, files[0]));
+        Assert.Empty(warnings);
+    }
+
+    [Theory]
+    [InlineData("-fci.json")] // Stryker.NET doesn't take this form
+    [InlineData("--config-files=ci.json")]
+    public void LookalikeArgumentsNameNoConfigFile(string arg)
+    {
+        Assert.Equal(new(4, "stryker-config.json"), Configured([arg], [], ("stryker-config.json", Json("4")), ("ci.json", Json("2"))));
+    }
+
+    [Theory]
+    [InlineData("-f")]
+    [InlineData("-f=")]
+    public void AConfigOptionWithoutAValueNamesNothing(string arg)
+    {
+        Assert.Null(Configured([arg], [], ("stryker-config.json", Json("4"))));
+    }
+
+    [Fact]
+    public void AnExplicitConcurrencyWinsOverTheConfigFile()
+    {
+        Assert.Null(Configured(["-c", "8"], [], ("stryker-config.json", Json("4"))));
+    }
+
+    [Fact]
+    public void JsonCommentsAreSkipped()
+    {
+        const string text = """
+            {
+              // "concurrency": 9,
+              "stryker-config": { /* repo's choice */ "project": "http://x", "concurrency": 3 }
+            }
+            """;
+
+        Assert.Equal(new(3, "stryker-config.json"), Configured([], [], ("stryker-config.json", text)));
+    }
+
+    [Theory]
+    [InlineData("stryker-config:\r\n  concurrency: '3' # why\r\n", 3)]
+    [InlineData("stryker-config:\n  concurrency: \"3\"", 3)]
+    [InlineData("stryker-config:\n  # concurrency: 3\n", null)]
+    [InlineData("stryker-config:\n  max-concurrency: 3\n", null)]
+    [InlineData("concurrency: 3\n", null)] // not under stryker-config
+    public void YamlConcurrencyIsRead(string text, int? expected)
+    {
+        Assert.Equal(expected, Configured([], [], ("stryker-config.yml", text))?.Concurrency);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("""{ "stryker-config": 1 }""")]
+    [InlineData("""{ "stryker-config": {} }""")]
+    [InlineData("""{ "stryker-config": { "concurrency": null } }""")]
+    [InlineData("""{ "concurrency": 4 }""")]
+    public void AConfigFileWithoutAConcurrencySetsNone(string text)
+    {
+        var warnings = new List<string>();
+
+        Assert.Null(Configured([], warnings, ("stryker-config.json", text)));
+        Assert.Empty(warnings);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-2")]
+    [InlineData("1.5")]
+    [InlineData("\"4\"")]
+    [InlineData("true")]
+    [InlineData("4")] // the closing braces are missing
+    public void AnUnusableConfigConcurrencyIsSaid(string value)
+    {
+        var warnings = new List<string>();
+        var text = value == "4" ? """{ "stryker-config": { "concurrency": 4""" : Json(value);
+
+        Assert.Null(Configured([], warnings, ("stryker-config.json", text)));
+
+        var warning = Assert.Single(warnings);
+        Assert.Contains("stryker-config.json", warning);
+        Assert.Contains("sizing the run as if it set none", warning);
+    }
+
+    [Fact]
+    public void OnlyABareHelpOptionIsHelp()
+    {
+        Assert.True(Stryker.IsHelp(["--help"]));
+        Assert.True(Stryker.IsHelp(["-h"]));
+        Assert.True(Stryker.IsHelp(["-?"]));
+        Assert.False(Stryker.IsHelp([]));
+        Assert.False(Stryker.IsHelp(["--version"])); // Stryker.NET's option for the project's version
+        Assert.False(Stryker.IsHelp(["-m", "--help"]));
+    }
+
     [Fact]
     public void RunnerSizeDefaultsAndCanBeOverridden()
     {
