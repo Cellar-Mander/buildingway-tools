@@ -198,7 +198,8 @@ public sealed class DevPluginTests : IDisposable
 
         public (int Code, string Output) TryOutput(string file, params string[] args)
         {
-            Assert.Equal(("gh", "api"), (file, args[0]));
+            Assert.Equal(("gh", "api", "-q"), (file, args[0], args[2]));
+            Assert.Contains(".check_runs[]", args[3]);
             Asked.Add(args[1]);
             return (GhExitCode ?? throw new ToolException("Couldn't start gh"), Jobs);
         }
@@ -517,6 +518,9 @@ public sealed class DevPluginTests : IDisposable
 
     [Theory]
     [InlineData("Directory.Build.props")]
+    [InlineData("Directory.Build.targets")]
+    [InlineData("global.json")]
+    [InlineData("nuget.config")]
     [InlineData("libs/Core/src/New.cs")]
     public void UntrackedFilesTheBuildReadsCount(string path)
     {
@@ -585,6 +589,18 @@ public sealed class DevPluginTests : IDisposable
         dotnet.Jobs = "test\tin_progress\t\nbuild\tcompleted\tfailure";
 
         AssertRefused(repo, "build (failure).\nTell the user.");
+    }
+
+    [Theory]
+    [InlineData("test\tcompleted\tfailure\nbuild\tcompleted\tcancelled", ": test (failure), build (cancelled).\nTell the user.")]
+    [InlineData("test\tin_progress\t\nbuild\tqueued\t", ": test, build.\nAsk the user whether to deploy now or wait.")]
+    public void SeveralJobsAreListed(string jobs, string message)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("main");
+        dotnet.Jobs = jobs;
+
+        AssertRefused(repo, message);
     }
 
     // The advisory revert-check fails the Tests workflow's run when every test passed

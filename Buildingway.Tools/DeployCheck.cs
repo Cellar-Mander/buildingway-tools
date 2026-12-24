@@ -17,18 +17,26 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
     /// <param name="withoutCi">Deploy whether CI is still running or failed.</param>
     public bool Passes(string? tested, bool withoutCi)
     {
-        // By name, not @{upstream}: a new branch's upstream may be origin/main
-        var branch = PushedCommit(git.Output("branch", "--show-current"));
-        var main = PushedCommit("main");
-        if ((branch ?? main) is not { } pushed)
+        string? pushed = null;
+        List<string> unpushed = [];
+        // By name, not @{upstream}: a new branch's upstream may be origin/main. main first, since a
+        // merged branch that moved on to main has main's code but an old origin/<branch>.
+        foreach (var branch in new[] { "main", git.Output("branch", "--show-current") })
+        {
+            if (PushedCommit(branch) is not { } commit)
+            {
+                continue;
+            }
+            pushed = commit;
+            unpushed = UnpushedCode(commit);
+            if (unpushed.Count == 0)
+            {
+                break;
+            }
+        }
+        if (pushed is null)
         {
             return tested is not null || Refuse("nothing here is pushed to origin, so CI hasn't checked this code.", TestFirst);
-        }
-        var unpushed = UnpushedCode(pushed);
-        if (unpushed.Count > 0 && main is not null && main != pushed && UnpushedCode(main).Count == 0)
-        {
-            // origin/<branch> is older than main, whose code this is: a merged branch moved on to main
-            (pushed, unpushed) = (main, []);
         }
         if (unpushed.Count > 0)
         {
@@ -70,9 +78,9 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
     /// <summary>In a folder at or below a project's, or a build file at the root, such as Directory.Build.props.</summary>
     private bool InBuild(string path)
     {
-        for (var slash = path.LastIndexOf('/'); slash > 0; slash = path.LastIndexOf('/', slash - 1))
+        for (var dir = Path.GetDirectoryName(path); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
         {
-            if (Directory.EnumerateFiles(Path.Combine(git.Top, path[..slash]), "*.csproj").Any())
+            if (Directory.EnumerateFiles(Path.Combine(git.Top, dir), "*.csproj").Any())
             {
                 return true;
             }
@@ -97,7 +105,7 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
         {
             return true;
         }
-        var failed = jobs.Where(j => j is { Status: "completed", Conclusion: not ("success" or "neutral") }).ToList();
+        var failed = jobs.Where(j => j is { Status: "completed", Conclusion: not "success" }).ToList();
         if (failed.Count > 0)
         {
             return Refuse(
