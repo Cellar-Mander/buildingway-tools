@@ -56,10 +56,6 @@ internal static partial class StrykerQueue
     public static Ticket? HeldTicket(string tickets, int pid, string proc)
     {
         var running = RunningTickets(tickets);
-        if (running.Count == 0)
-        {
-            return null;
-        }
         while (ReadStat(proc, pid) is var (parent, start))
         {
             // The start time tells a holder from a later process with its pid

@@ -181,6 +181,13 @@ public sealed class StrykerTests
     }
 
     [Fact]
+    public void ATrailingConfigOptionNamesNothing()
+    {
+        // Stryker.NET refuses it; it only mustn't crash here first
+        Assert.Equal(new(4, "stryker-config.json"), Configured(["-f"], [], ("stryker-config.json", Json("4"))));
+    }
+
+    [Fact]
     public void AnEmptyConfigOptionNamesNothing()
     {
         Assert.Null(Configured(["-f="], [], ("stryker-config.json", Json("4"))));
