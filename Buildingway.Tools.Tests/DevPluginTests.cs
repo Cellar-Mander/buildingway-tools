@@ -515,6 +515,35 @@ public sealed class DevPluginTests : IDisposable
         Assert.Equal([$"repos/{{owner}}/{{repo}}/commits/{pushed}/check-runs?per_page=100"], dotnet.Asked);
     }
 
+    [Theory]
+    [InlineData("Directory.Build.props")]
+    [InlineData("libs/Core/src/New.cs")]
+    public void UntrackedFilesTheBuildReadsCount(string path)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        Write(repo, "libs/Core/Core.csproj", "<Project />");
+        repo.Commit("Core");
+        repo.Push("main");
+        Write(repo, path);
+
+        AssertRefused(repo, $"\n  {path}\n");
+    }
+
+    [Fact]
+    public void AMergedBranchMovedOnToMainIsMainsCode()
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        repo.Push("feature");
+        repo.Git.Output("switch", "-q", "-c", "feature");
+        Write(repo, "MyPlugin/OnMain.cs");
+        repo.Commit("On main");
+        repo.Push("main");
+
+        AssertDeploys(repo);
+
+        Assert.Contains(repo.Git.Output("rev-parse", "HEAD"), Assert.Single(dotnet.Asked));
+    }
+
     [Fact]
     public void ACheckoutBehindOriginHasNothingUnpushed()
     {
@@ -573,6 +602,7 @@ public sealed class DevPluginTests : IDisposable
     [Theory]
     [InlineData("")]
     [InlineData("lint / zizmor\tcompleted\tsuccess")]
+    [InlineData("test / test\tcompleted\tskipped")]
     public void ACommitCiNeverTestedNeedsToSayWhatWasTested(string jobs)
     {
         using var repo = new PluginRepo("MyPlugin");
@@ -580,6 +610,7 @@ public sealed class DevPluginTests : IDisposable
         dotnet.Jobs = jobs;
 
         AssertRefused(repo, "CI has no build or test job");
+        AssertRefused(repo, "CI has no build or test job", "--without-ci");
         AssertDeploys(repo, "--tested", "MyPlugin.Core.Tests");
     }
 

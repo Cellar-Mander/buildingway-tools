@@ -17,12 +17,19 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
     /// <param name="withoutCi">Deploy whether CI is still running or failed.</param>
     public bool Passes(string? tested, bool withoutCi)
     {
-        var pushed = PushedCommit();
-        if (pushed is null)
+        // By name, not @{upstream}: a new branch's upstream may be origin/main
+        var branch = PushedCommit(git.Output("branch", "--show-current"));
+        var main = PushedCommit("main");
+        if ((branch ?? main) is not { } pushed)
         {
             return tested is not null || Refuse("nothing here is pushed to origin, so CI hasn't checked this code.", TestFirst);
         }
         var unpushed = UnpushedCode(pushed);
+        if (unpushed.Count > 0 && main is not null && main != pushed && UnpushedCode(main).Count == 0)
+        {
+            // origin/<branch> is older than main, whose code this is: a merged branch moved on to main
+            (pushed, unpushed) = (main, []);
+        }
         if (unpushed.Count > 0)
         {
             var more = unpushed.Count > FilesShown ? $"\n  and {unpushed.Count - FilesShown} more" : "";
@@ -37,12 +44,10 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
         or --tested "<why no test reaches it>".
         """;
 
-    /// <summary>The newest commit of this checkout that is on origin, or null.</summary>
-    private string? PushedCommit()
+    /// <summary>The newest commit of this checkout that origin's branch has, or null when there is no such branch.</summary>
+    private string? PushedCommit(string branch)
     {
-        // By name, not @{upstream}: a new branch's upstream may be origin/main
-        var branch = "refs/remotes/origin/" + git.Output("branch", "--show-current");
-        var (code, commit) = git.TryOutput("merge-base", git.HasRef(branch) ? branch : "refs/remotes/origin/main", "HEAD");
+        var (code, commit) = git.TryOutput("merge-base", $"refs/remotes/origin/{branch}", "HEAD");
         return code == 0 ? commit : null;
     }
 
@@ -51,7 +56,7 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
     {
         var tracked = Files("diff", "--name-only", "-z", pushed);
         // Untracked files elsewhere, such as notes at the root, aren't part of a build
-        var untracked = Files("ls-files", "--others", "--exclude-standard", "-z").Where(InProjectFolder);
+        var untracked = Files("ls-files", "--others", "--exclude-standard", "-z").Where(InBuild);
         return [.. tracked.Concat(untracked).Where(IsCode)];
     }
 
@@ -62,16 +67,21 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
         !path.StartsWith(".github/", StringComparison.Ordinal) &&
         !path.StartsWith(".claude/", StringComparison.Ordinal);
 
-    private bool InProjectFolder(string path) =>
-        path.IndexOf('/') is > 0 and var slash &&
-        Directory.EnumerateFiles(Path.Combine(git.Top, path[..slash]), "*.csproj").Any();
+    /// <summary>In a folder at or below a project's, or a build file at the root, such as Directory.Build.props.</summary>
+    private bool InBuild(string path)
+    {
+        for (var slash = path.LastIndexOf('/'); slash > 0; slash = path.LastIndexOf('/', slash - 1))
+        {
+            if (Directory.EnumerateFiles(Path.Combine(git.Top, path[..slash]), "*.csproj").Any())
+            {
+                return true;
+            }
+        }
+        return !path.Contains('/') && Path.GetExtension(path) is ".props" or ".targets" or ".json" or ".config";
+    }
 
     private bool CiPassed(string commit, string? tested, bool withoutCi)
     {
-        if (withoutCi)
-        {
-            return true;
-        }
         var at = commit[..7];
         if (Jobs(commit) is not { } jobs)
         {
@@ -83,7 +93,11 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
             return tested is not null || Refuse(
                 $"CI has no build or test job for {at} (no PR, a PR with conflicts, or pushed moments ago).", TestFirst);
         }
-        var failed = jobs.Where(j => j is { Status: "completed", Conclusion: not ("success" or "skipped" or "neutral") }).ToList();
+        if (withoutCi)
+        {
+            return true;
+        }
+        var failed = jobs.Where(j => j is { Status: "completed", Conclusion: not ("success" or "neutral") }).ToList();
         if (failed.Count > 0)
         {
             return Refuse(
@@ -96,7 +110,7 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
             "Ask the user whether to deploy now or wait. Now: deploy again with --without-ci. Wait: deploy again once CI is done.");
     }
 
-    /// <summary>CI's build and test jobs for a commit, or null when GitHub can't be asked.</summary>
+    /// <summary>CI's build and test jobs for a commit, without skipped ones, or null when GitHub can't be asked.</summary>
     private List<(string Name, string Status, string Conclusion)>? Jobs(string commit)
     {
         int code;
@@ -118,7 +132,7 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
         // reusable workflow's job is named "<caller's job> / build" or "<caller's job> / test".
         return [.. output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.TrimEnd('\r').Split('\t'))
-            .Where(f => f[0].Split(" / ")[^1] is "build" or "test")
+            .Where(f => f[0].Split(" / ")[^1] is "build" or "test" && f[2] != "skipped")
             .Select(f => (f[0], f[1], f[2]))];
     }
 
