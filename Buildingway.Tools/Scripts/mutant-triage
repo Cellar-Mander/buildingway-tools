@@ -16,7 +16,7 @@
                                                         --json JSON`; never starts a mutation run
     mutant-triage plan new NAME [--before NAME] [--file FILE]  start a plan from a kept report (see below)
     mutant-triage plan set KEY... ACTION --note TEXT    kill, remove, suppress, narrow, follow-up or spec
-    mutant-triage plan show [--rows] | approve | verify NAME | pr | drop
+    mutant-triage plan show [--rows] | approve | verify NAME | waiting | pr | drop
 
 Reads the mutation-testing-elements JSON report that Stryker (.NET, JS, Scala) writes, or the
 JSON lines that `cosmic-ray dump SESSION` writes (Python). REPORT, BEFORE and AFTER are a path
@@ -230,28 +230,28 @@ def parse_test_map(text):
 
 def cr_coverage(report_path):
     """Which tests run each line of the mutated files, {file: {sha256, tests, lines}}, from the test-map.tsv that the
-    mutation harness writes next to its report (mutation/per-test-map.md), or the coverage.json that it wrote before
-    dev-tools 0.8.0; {} if there is neither. Exits if the map can't be read."""
+    mutation harness writes next to its report (mutation/per-test-map.md); {} if there is none. Exits if the map
+    can't be read, or if there is only the coverage.json that the harness wrote before dev-tools 0.8.0."""
     path = os.path.join(os.path.dirname(report_path), "test-map.tsv")
     try:
         with open(path, encoding="utf-8", newline="") as f:
             files, tests = parse_test_map(f.read())
     except FileNotFoundError:
-        pass
+        folder = os.path.dirname(report_path)
+        # `coverage json` writes a coverage.json too, without hashes: that one is not the harness's
+        if '"sha256": "' in read_source(folder, "coverage.json"):
+            sys.exit(f"mutant-triage: {os.path.join(folder, 'coverage.json')} is in the format from before dev-tools "
+                     "0.8.0, which is no longer read. Run the mutation harness again to get a test-map.tsv, or delete "
+                     "the file to read the report without coverage")
+        return {}
     except ValueError as e:
         sys.exit(f"mutant-triage: {path}: {e}")
-    else:
-        cov = {p: {"sha256": sha, "tests": list(tests), "lines": {}} for p, sha in files.items()}
-        for i, (src, _) in enumerate(tests.values()):
-            for p, spans in src.items():
-                for n in spans if isinstance(spans, str) else (n for a, b in spans for n in range(a, b + 1)):
-                    cov[p]["lines"].setdefault(str(n), []).append(i)
-        return cov
-    try:
-        with open(os.path.join(os.path.dirname(report_path), "coverage.json"), encoding="utf-8") as f:
-            return json.load(f).get("files") or {}
-    except (OSError, ValueError):
-        return {}
+    cov = {p: {"sha256": sha, "tests": list(tests), "lines": {}} for p, sha in files.items()}
+    for i, (src, _) in enumerate(tests.values()):
+        for p, spans in src.items():
+            for n in spans if isinstance(spans, str) else (n for a, b in spans for n in range(a, b + 1)):
+                cov[p]["lines"].setdefault(str(n), []).append(i)
+    return cov
 
 
 def cr_covered_by(cov, src, first, last):
@@ -1026,6 +1026,15 @@ def deviation(action, n):
     return "" if EXPECTED[action][1](n) else now
 
 
+def plan_waiting(a, _root, _cfg, plans):
+    """Prints the approved plans that a run of the commit would be compared with; changes nothing."""
+    ids = dict.fromkeys(p["approved"] for p, _ in waiting(plans) if p["commit"] != a.commit)
+    if not ids:
+        return 3
+    print(", ".join(ids))
+    return 0
+
+
 def plan_verify(a, root, cfg, plans):
     rows = waiting(plans)
     if not rows:
@@ -1098,7 +1107,7 @@ def plan_drop(_a, _root, _cfg, plans):
 
 def cmd_plan(a, root, cfg):
     return {"new": plan_new, "set": plan_set, "show": plan_show, "approve": plan_approve, "verify": plan_verify,
-            "pr": plan_pr, "drop": plan_drop}[a.step](a, root, cfg, load_plans())
+            "waiting": plan_waiting, "pr": plan_pr, "drop": plan_drop}[a.step](a, root, cfg, load_plans())
 
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -1405,6 +1414,8 @@ def main(argv=None):
     s = steps.add_parser("verify", help="compare a later report with the approved plan")
     s.add_argument("report", metavar="NAME")
     s.add_argument("--commit", help="the commit the report is of")
+    s = steps.add_parser("waiting", help="the approved plans that wait for a report; exit 3 when none does")
+    s.add_argument("--commit", help="the commit the report would be of")
     steps.add_parser("pr", help="the approved plans, for the PR description")
     steps.add_parser("drop", help="give up the open plan")
     a = p.parse_args(argv)
