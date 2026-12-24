@@ -74,6 +74,7 @@ public sealed class SetupRepoTests : IDisposable
             ✓ Actions workflow permissions
             ✓ label no-changelog
             ✓ label mutation
+            ✓ label mutation-followup
 
             """, output.ToString().ReplaceLineEndings("\n"));
     }
@@ -139,11 +140,11 @@ public sealed class SetupRepoTests : IDisposable
 
         Assert.Equal(
             [("POST", $"repos/{Repo}/rulesets"), ("PUT", $"repos/{Repo}/actions/permissions/workflow"),
-             ("POST", $"repos/{Repo}/labels"), ("POST", $"repos/{Repo}/labels")],
+             ("POST", $"repos/{Repo}/labels"), ("POST", $"repos/{Repo}/labels"), ("POST", $"repos/{Repo}/labels")],
             github.Sent.Select(s => (s.Method, s.Path)));
         var ruleset = github.Sent[0].Body;
         Assert.True(Json.Matches(ruleset, Fixture("ruleset.json")), "the created ruleset is say-my-name's");
-        Assert.Equal(["no-changelog", "mutation"], github.Sent.Skip(2).Select(s => (string)s.Body["name"]!));
+        Assert.Equal(["no-changelog", "mutation", "mutation-followup"], github.Sent.Skip(2).Select(s => (string)s.Body["name"]!));
         Assert.Contains("Manage Actions access", output.ToString());
     }
 
@@ -163,6 +164,7 @@ public sealed class SetupRepoTests : IDisposable
             → Actions workflow permissions: update
             → label no-changelog: create
             → label mutation: create
+            → label mutation-followup: create
               Not checked: if the Buildingway.Tools package is private, give this repo Read under
               its "Manage Actions access" settings, or CI can't restore the tool.
 
@@ -189,6 +191,7 @@ public sealed class SetupRepoTests : IDisposable
             ✓ Actions workflow permissions
             ✓ label no-changelog
             ✗ label mutation: would update
+            ✓ label mutation-followup
             Run without --check to apply.
 
             """, output.ToString().ReplaceLineEndings("\n"));

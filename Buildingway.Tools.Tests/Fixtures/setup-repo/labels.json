@@ -73,6 +73,12 @@
       "default": false
     },
     {
+      "name": "mutation-followup",
+      "color": "fbca04",
+      "description": "The user lets this PR's mutation survivors through; only the user adds it",
+      "default": false
+    },
+    {
       "name": "no-changelog",
       "color": "ededed",
       "description": "Plugin code change users won't notice; skips the Changelog check",

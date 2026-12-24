@@ -13,7 +13,7 @@ name, so nothing in the tool is specific to one plugin.
 | `release publish <version> [--testing]` | Runs the plugin repo's Release workflow on main |
 | `release verify <version>[-rc<n>]` | Checks the tag, GitHub release, zip manifest and live `repo.json` |
 | `revert-check` | Do the branch's new or changed tests fail with its product changes reverted? (needs `python3`) |
-| `mutant-triage` | Works through a Stryker run's surviving mutants (needs `python3`) |
+| `mutant-triage` | Works through a Stryker run's surviving mutants; `mutant-triage check` exits 1 when one survived, for CI (needs `python3`) |
 | `stryker [args]` | Runs `dotnet stryker` with its concurrency and memory capped to fit the machine |
 | `setup-repo [--check]` | Sets the repo's ruleset, merge settings, Actions permissions and labels, and writes local dev files (needs `gh`) |
 
@@ -119,8 +119,9 @@ takes the repo from the csproj (`--repo owner/name` for a repo without one yet).
 
 - GitHub: the "Protect Main" ruleset on `main` (PRs only, no deletion or force push, buildingway-ci's
   checks required), merge settings, a read-only Actions token that may open PRs (for the release's
-  `repo.json` PR), and the `no-changelog` and `mutation` labels the shared workflows read. Settings
-  that differ are overwritten.
+  `repo.json` PR), and the labels `no-changelog` and `mutation`, which the shared workflows read, and
+  `mutation-followup`, with which `mutant-triage check` passes a PR in spite of its surviving mutants
+  (only the user adds it). Settings that differ are overwritten.
 - Local, kept off the remote through `.git/info/exclude`: `.claude/checks` and `.worktreeinclude`,
   created when missing and only reported when they differ. `.claude/checks` configures the
   maintainer's local checks (the `dev-tools` plugin in skinkit, a private repo). It names no build,
