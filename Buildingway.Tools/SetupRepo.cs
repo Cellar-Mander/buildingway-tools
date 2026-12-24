@@ -215,6 +215,8 @@ internal sealed class SetupRepo(IGitHub github, string repo, TextWriter output, 
     [
         ("no-changelog", "ededed", "Plugin code change users won't notice; skips the Changelog check"),
         ("mutation", "5319e7", "Run Stryker.NET mutation testing on this PR (advisory)"),
+        // As in skinkit, whose followup-label-hook keeps Claude from adding it
+        ("mutation-followup", "fbca04", "The user lets this PR's mutation survivors through; only the user adds it"),
     ];
 
     private void ApplyLabels()
