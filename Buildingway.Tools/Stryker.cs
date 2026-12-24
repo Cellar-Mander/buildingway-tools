@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Buildingway.Tools;
 
@@ -9,7 +11,7 @@ namespace Buildingway.Tools;
 /// responding. Pure, so the sizing is tested without systemd or a Windows job; StrykerHost reads
 /// the machine and launches the run.
 /// </summary>
-internal static class Stryker
+internal static partial class Stryker
 {
     /// <summary>Overrides <see cref="DefaultRunnerMiB"/>, in MiB.</summary>
     public const string RunnerVariable = "BUILDINGWAY_STRYKER_RUNNER_MB";
@@ -24,24 +26,34 @@ internal static class Stryker
 
     private const long MiB = 1024 * 1024;
 
+    /// <summary>The concurrency a Stryker config file sets.</summary>
+    internal sealed record Configured(int Concurrency, string File);
+
     /// <param name="Args">The arguments to pass to dotnet stryker.</param>
-    /// <param name="Concurrency">The concurrency added to the arguments, or null when they gave one.</param>
+    /// <param name="Concurrency">The concurrency chosen here or kept from the config file, or null when the arguments gave one.</param>
     /// <param name="Ceiling">The memory ceiling in bytes: half the memory available at the start.</param>
-    internal sealed record Plan(string[] Args, int? Concurrency, long Ceiling);
+    /// <param name="Configured">What the config file set, when the arguments gave nothing.</param>
+    internal sealed record Plan(string[] Args, int? Concurrency, long Ceiling, Configured? Configured = null);
 
     /// <summary>
     /// Adds --concurrency N unless the arguments give one, where N = max(1, min(cores / 2,
-    /// ceiling / per-runner)) and the ceiling is half the available memory.
+    /// ceiling / per-runner)) and the ceiling is half the available memory. A concurrency from the
+    /// config file is the repo's choice: never raised, and lowered only when fewer runners fit.
     /// </summary>
-    public static Plan Size(string[] args, int cores, long availableBytes, long runnerBytes)
+    public static Plan Size(string[] args, int cores, long availableBytes, long runnerBytes, Configured? configured = null)
     {
         var ceiling = availableBytes / 2;
         if (GivesConcurrency(args))
         {
             return new Plan(args, null, ceiling);
         }
-        var concurrency = (int)Math.Max(1, Math.Min(cores / 2, ceiling / runnerBytes));
-        return new Plan([.. args, "--concurrency", concurrency.ToString(CultureInfo.InvariantCulture)], concurrency, ceiling);
+        var fits = Math.Max(1, ceiling / runnerBytes);
+        if (configured is not null && configured.Concurrency <= fits)
+        {
+            return new Plan(args, configured.Concurrency, ceiling, configured);
+        }
+        var concurrency = (int)(configured is null ? Math.Max(1, Math.Min(cores / 2, fits)) : fits);
+        return new Plan([.. args, "--concurrency", concurrency.ToString(CultureInfo.InvariantCulture)], concurrency, ceiling, configured);
     }
 
     /// <summary>True when the arguments set Stryker's concurrency (-c, --concurrency, with or without a value attached).</summary>
@@ -51,6 +63,86 @@ internal static class Stryker
         || a.StartsWith("--concurrency:", StringComparison.Ordinal)
         || a.StartsWith("-c=", StringComparison.Ordinal)
         || a.StartsWith("-c:", StringComparison.Ordinal));
+
+    /// <summary>The config files Stryker.NET looks for in its working folder, in its order.</summary>
+    private static readonly string[] DefaultConfigFiles = ["stryker-config.json", "stryker-config.yml", "stryker-config.yaml"];
+
+    /// <summary>
+    /// The concurrency in the config file Stryker.NET will read: the one -f/--config-file names, else
+    /// the first default one in <paramref name="folder"/>. Null when the arguments give a concurrency or
+    /// the file sets none; a value it can't use gets a warning (Stryker.NET reports a missing file itself).
+    /// </summary>
+    public static Configured? ConfiguredConcurrency(string[] args, string folder, Action<string> warn)
+    {
+        if (GivesConcurrency(args))
+        {
+            return null;
+        }
+        var file = NamedConfigFile(args) ?? DefaultConfigFiles.FirstOrDefault(f => File.Exists(Path.Combine(folder, f)));
+        if (string.IsNullOrEmpty(file) || !File.Exists(Path.Combine(folder, file)))
+        {
+            return null;
+        }
+        try
+        {
+            var text = File.ReadAllText(Path.Combine(folder, file));
+            var value = file.EndsWith(".yml", StringComparison.Ordinal) || file.EndsWith(".yaml", StringComparison.Ordinal)
+                ? YamlConcurrency().Match(text).Groups[2].Value
+                : JsonConcurrency(text);
+            if (value.Length == 0)
+            {
+                return null;
+            }
+            if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var concurrency) && concurrency > 0)
+            {
+                return new Configured(concurrency, file);
+            }
+            warn($"⚠ {file} sets concurrency {value}, not a whole number above 0; sizing the run as if it set none.");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            warn($"⚠ Couldn't read a concurrency from {file} ({e.Message}); sizing the run as if it set none.");
+        }
+        return null;
+    }
+
+    /// <summary>The file -f or --config-file names: "-f X", "-f=X" or "-f:X", but not "-fX".</summary>
+    private static string? NamedConfigFile(string[] args)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            foreach (var option in (string[])["-f", "--config-file"])
+            {
+                if (args[i] == option && i + 1 < args.Length)
+                {
+                    return args[i + 1];
+                }
+                if (args[i].StartsWith(option + "=", StringComparison.Ordinal) || args[i].StartsWith(option + ":", StringComparison.Ordinal))
+                {
+                    return args[i][(option.Length + 1)..];
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>stryker-config.concurrency as written, or "" when it isn't set.</summary>
+    private static string JsonConcurrency(string text)
+    {
+        using var json = JsonDocument.Parse(text, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        return json.RootElement.ValueKind == JsonValueKind.Object
+            && json.RootElement.TryGetProperty("stryker-config", out var config) && config.ValueKind == JsonValueKind.Object
+            && config.TryGetProperty("concurrency", out var value) && value.ValueKind != JsonValueKind.Null
+            ? value.GetRawText()
+            : "";
+    }
+
+    // Only the one key, so no YAML parser
+    [GeneratedRegex("""^[ \t]+concurrency:[ \t]*(['"]?)(\d+)\1[ \t]*(?:#.*)?\r?$""", RegexOptions.Multiline)]
+    private static partial Regex YamlConcurrency();
+
+    /// <summary>Only asks for Stryker's help: nothing runs, so it needs no queue and no limits.</summary>
+    public static bool IsHelp(string[] args) => args is ["-h" or "-?" or "--help"];
 
     /// <summary>Bytes per runner: <see cref="RunnerVariable"/> in MiB when set, else the default.</summary>
     public static long RunnerBytes(string? variable)
@@ -130,9 +222,14 @@ internal static class Stryker
     /// <param name="ceilingBy">What enforces the ceiling, or null when nothing does.</param>
     public static string Summary(Plan plan, int cores, long availableBytes, long runnerBytes, string? ceilingBy)
     {
-        var concurrency = plan.Concurrency is { } n
-            ? $"concurrency {n} ({cores} cores, {MiBs(availableBytes)} available, {MiBs(runnerBytes)} per runner)"
-            : "concurrency as given";
+        var concurrency = plan switch
+        {
+            { Concurrency: null } => "concurrency as given",
+            { Concurrency: { } n, Configured: { } c } when n == c.Concurrency => $"concurrency {n} from {c.File}",
+            { Concurrency: { } n, Configured: { } c } =>
+                $"concurrency {n}, lowered from the {c.Concurrency} {c.File} sets: {MiBs(plan.Ceiling)} holds {n} at {MiBs(runnerBytes)} per runner",
+            { Concurrency: { } n } => $"concurrency {n} ({cores} cores, {MiBs(availableBytes)} available, {MiBs(runnerBytes)} per runner)",
+        };
         var ceiling = ceilingBy is null ? "no memory ceiling" : $"memory ceiling {MiBs(plan.Ceiling)} ({ceilingBy})";
         return $"Stryker: {concurrency}; {ceiling}";
     }

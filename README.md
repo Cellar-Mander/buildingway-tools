@@ -136,8 +136,9 @@ use `mutant-triage run` or `rerun` locally, set them in `.claude/checks` to comm
 `dotnet buildingway stryker`.
 
 - **Concurrency**: unless the args give `--concurrency`/`-c`, it passes
-  `--concurrency N`, N = max(1, min(logical cores / 2, ceiling / 768 MiB)). This overrides a
-  `concurrency` in `stryker-config.json`; pass `-c` to choose. Set
+  `--concurrency N`, N = max(1, min(logical cores / 2, ceiling / 768 MiB)). A `concurrency` in the
+  Stryker config file (the one `-f` names, else `stryker-config.json`, `.yml` or `.yaml`) is kept: never
+  raised, and lowered, with a message, only when fewer runners fit under the ceiling. Set
   `BUILDINGWAY_STRYKER_RUNNER_MB` to change the 768 MiB per runner (measured on
   Jaunt.Core.Tests: about 320 MiB per extra runner, vstest.console plus test host).
 - **Memory ceiling**: half the memory available at the start (`MemAvailable` on Linux,
@@ -150,9 +151,16 @@ use `mutant-triage run` or `rerun` locally, set them in `.claude/checks` to comm
   Left to pick by size, it once killed Stryker after two runaway test hosts overflowed the
   ceiling together, ending the run with no report.
 - **CI** (`CI=true`): concurrency only; the runner is disposable.
-- **One run at a time**: a second `buildingway stryker` run (per user, any repo) waits, naming the
-  one that holds the lock, then sizes itself to the memory left, since two runs sized to half the
-  free memory each could use it all. Bare `dotnet stryker` runs don't take the lock.
+- **One run at a time**: on Linux, with skinkit's `run-guard` on `PATH`, a run takes a ticket in its
+  queue, so it waits for every other local test, build and mutation run: without a ticket, the tool
+  starts itself again as `run-guard -- dotnet buildingway stryker ...`; one started by run-guard
+  uses that ticket. run-guard refuses a run without `--mutate` or `--since`
+  (`run-guard --full dotnet buildingway stryker` runs it anyway), and the run's wait and peak memory go in
+  its `peaks.jsonl`. On a CI runner (`CI=true` and `GITHUB_ACTIONS=true`) there is no queue.
+  Every run then also takes a lock (per user, any repo), which is all that keeps runs apart without
+  run-guard: a second `buildingway stryker` waits, naming the one that holds it, then sizes itself to the
+  memory left, since two runs sized to half the free memory each could use it all. Bare
+  `dotnet stryker` runs don't take the lock.
 
 It prints one line with the concurrency and ceiling it chose.
 

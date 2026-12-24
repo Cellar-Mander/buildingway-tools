@@ -1,3 +1,7 @@
+using System.Collections;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace Buildingway.Tools;
@@ -11,7 +15,29 @@ internal static class StrykerHost
 {
     public static int Run(string[] args)
     {
+        if (Stryker.IsHelp(args))
+        {
+            return Shell.RunCode("dotnet", ["stryker", .. args]);
+        }
         var runner = Stryker.RunnerBytes(Environment.GetEnvironmentVariable(Stryker.RunnerVariable));
+        StrykerQueue.Ticket? ticket = null;
+        if (OperatingSystem.IsLinux() && !StrykerQueue.IsCiRunner(Environment.GetEnvironmentVariable("CI"), Environment.GetEnvironmentVariable("GITHUB_ACTIONS")))
+        {
+            var entry = StrykerQueue.Enter(
+                StrykerQueue.Folder(Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR"), GetUid()),
+                Environment.ProcessId,
+                "/proc",
+                Environment.GetEnvironmentVariable(StrykerQueue.RequeuedVariable) is not null,
+                Environment.GetEnvironmentVariable("PATH"),
+                Console.Error.WriteLine);
+            if (entry.RunGuard is { } runGuard)
+            {
+                BecomeRunGuard(runGuard, StrykerQueue.RunGuardArgs(Environment.ProcessPath, args));
+            }
+            ticket = entry.Ticket;
+        }
+        // After the ticket, never before: a run waiting for its turn holds nothing another run needs. The lock
+        // keeps runs apart that aren't in the queue: no run-guard here, or a version from before it joined.
         // Before reading the available memory, so a run that waited sizes itself to what the other left
         var lockPath = StrykerLock.DefaultPath(OperatingSystem.IsLinux() ? Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR") : null, Path.GetTempPath());
         using var held = StrykerLock.Acquire(
@@ -26,7 +52,8 @@ internal static class StrykerHost
         {
             Console.Error.WriteLine("⚠ Couldn't read the available memory; sizing for one runner's worth.");
         }
-        var plan = Stryker.Size(args, cores, available ?? 2 * runner, runner);
+        var configured = Stryker.ConfiguredConcurrency(args, Environment.CurrentDirectory, Console.Error.WriteLine);
+        var plan = Stryker.Size(args, cores, available ?? 2 * runner, runner, configured);
 
         string? ceilingBy = null;
         Func<int>? run = null;
@@ -40,7 +67,16 @@ internal static class StrykerHost
             {
                 ceilingBy = "systemd scope";
                 var unit = Stryker.ScopeUnit(Environment.ProcessId);
-                run = () => RunInScope(systemdArgs(unit, plan.Args), unit);
+                run = () =>
+                {
+                    var clock = Stopwatch.StartNew();
+                    var (code, peak) = RunInScope(systemdArgs(unit, plan.Args), unit);
+                    if (ticket is not null && peak > 0)
+                    {
+                        LogPeak(StrykerQueue.PeakLine(DateTime.Now, Environment.CurrentDirectory, args, plan, peak, ticket, clock.Elapsed, code));
+                    }
+                    return code;
+                };
             }
             else
             {
@@ -73,30 +109,64 @@ internal static class StrykerHost
     }
 
     /// <summary>
+    /// Replaces this process with run-guard. As a child it would outlive a tool that is killed while it
+    /// waits, and start a run nobody wants when its turn comes.
+    /// </summary>
+    [DoesNotReturn]
+    internal static void BecomeRunGuard(string runGuard, string[] args)
+    {
+        // Built here: SetEnvironmentVariable doesn't change the environment execve would pass on
+        var environment = Environment.GetEnvironmentVariables().Cast<DictionaryEntry>()
+            .Select(v => $"{v.Key}={v.Value}")
+            .Append($"{StrykerQueue.RequeuedVariable}=1");
+        _ = Execve(runGuard, [runGuard, .. args, null], [.. environment, null]);
+        throw new ToolException($"Couldn't start {runGuard}: {Marshal.GetLastPInvokeErrorMessage()}");
+    }
+
+    /// <summary>
     /// Runs systemd-run and, until it exits, marks the test processes in its scope as the OOM
     /// killer's first pick. Raising a process's oom_score_adj needs no privilege. Test hosts start
     /// once per runner (and again after a kill), so polling marks each long before a mutant runs.
+    /// Returns the exit code and the scope's peak memory in bytes (0 when it couldn't be read).
     /// </summary>
-    private static int RunInScope(string[] systemdArgs, string unit)
+    private static (int Code, long Peak) RunInScope(string[] systemdArgs, string unit)
     {
         using var process = Shell.StartChild("systemd-run", systemdArgs);
         var marked = new HashSet<int>();
+        long peak = 0;
         while (!process.WaitForExit(200))
         {
-            MarkExpendable(process.Id, unit, marked);
+            // Read each time: the scope is gone once the run ends
+            peak = Math.Max(peak, WatchScope(process.Id, unit, marked));
         }
         process.WaitForExit();
-        return process.ExitCode;
+        return (process.ExitCode, peak);
     }
 
-    private static void MarkExpendable(int root, string unit, HashSet<int> marked)
+    /// <summary>Adds the run to run-guard's log; a log that can't be written doesn't fail the run.</summary>
+    private static void LogPeak(string line)
+    {
+        var path = StrykerQueue.PeaksPath(Environment.GetEnvironmentVariable("XDG_STATE_HOME"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.AppendAllText(path, line + "\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"⚠ Couldn't log the run's peak memory to {path}: {e.Message}");
+        }
+    }
+
+    /// <summary>Marks the scope's test processes expendable and returns its peak memory so far (0 when unknown).</summary>
+    private static long WatchScope(int root, string unit, HashSet<int> marked)
     {
         try
         {
             // systemd-run execs dotnet stryker in its own process, so root's cgroup is the scope
             if (Stryker.ScopeCgroup(File.ReadAllText($"/proc/{root}/cgroup"), unit) is not { } cgroup)
             {
-                return;
+                return 0;
             }
             foreach (var line in File.ReadAllLines($"/sys/fs/cgroup{cgroup}/cgroup.procs"))
             {
@@ -119,10 +189,12 @@ internal static class StrykerHost
                     // Gone already
                 }
             }
+            return long.Parse(File.ReadAllText($"/sys/fs/cgroup{cgroup}/memory.peak"), CultureInfo.InvariantCulture);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // The scope is gone or not there yet
+            // The scope is gone or not there yet, or the kernel has no memory.peak (before 5.19)
+            return 0;
         }
     }
 
@@ -271,6 +343,16 @@ internal static class StrykerHost
         public ulong AvailVirtual;
         public ulong AvailExtendedVirtual;
     }
+
+    [DllImport("libc", EntryPoint = "getuid")]
+    private static extern uint GetUid();
+
+    // LPStr is UTF-8 on Unix; string arrays take no LPUTF8Str
+    [DllImport("libc", EntryPoint = "execve", SetLastError = true)]
+    private static extern int Execve(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[] args,
+        [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[] environment);
 
     [DllImport("kernel32", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
