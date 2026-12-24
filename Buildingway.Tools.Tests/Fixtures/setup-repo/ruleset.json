@@ -52,7 +52,7 @@
             "integration_id": 15368
           },
           {
-            "context": "size / size",
+            "context": "pr-size / size",
             "integration_id": 15368
           },
           {

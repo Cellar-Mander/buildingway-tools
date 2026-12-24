@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Buildingway.Tools.Tests;
 
@@ -85,6 +86,46 @@ public sealed class SetupRepoTests : IDisposable
     public void TheStandardRulesetProtectsMainLikeSayMyName() =>
         // revert-check: not revert-sensitive (kills a surviving mutant: pins existing behaviour)
         Assert.True(Json.Matches(Fixture("ruleset.json")["conditions"], SetupRepo.DesiredRuleset()["conditions"]));
+
+    /// <summary>
+    /// The jobs in a workflow fixture, by key: the name each reports under and the workflow it calls, if any.
+    /// </summary>
+    private static Dictionary<string, (string Name, string? Uses)> Jobs(string file)
+    {
+        var jobs = new Dictionary<string, (string Name, string? Uses)>();
+        string? job = null;
+        var text = File.ReadLines(Path.Combine(AppContext.BaseDirectory, "Fixtures", "setup-repo", file));
+        foreach (var line in text.SkipWhile(l => l != "jobs:").Skip(1))
+        {
+            if (Regex.Match(line, @"^  ([\w-]+):\s*$") is { Success: true } key)
+            {
+                job = key.Groups[1].Value;
+                jobs[job] = (job, null);
+            }
+            else if (job is not null && Regex.Match(line, @"^    (name|uses): (\S+)") is { Success: true } field)
+            {
+                var value = field.Groups[2].Value;
+                jobs[job] = field.Groups[1].Value == "name" ? (value, jobs[job].Uses) : (jobs[job].Name, value);
+            }
+        }
+        return jobs;
+    }
+
+    // callers/ is say-my-name's workflows and buildingway-ci/ the v0.11.0 ones they call; copy both again
+    // when a job is renamed
+    [Fact]
+    public void EachRequiredCheckIsOneThePluginReposWorkflowsReport()
+    {
+        const string shared = "Cellar-Mander/buildingway-ci/.github/workflows/";
+        var reported =
+            from caller in new[] { "test.yml", "pr-build.yml", "pr-size.yml", "workflow-lint.yml" }
+            from job in Jobs($"callers/{caller}").Values
+            where job.Uses?.StartsWith(shared, StringComparison.Ordinal) == true
+            from called in Jobs($"buildingway-ci/{job.Uses![shared.Length..].Split('@')[0]}").Values
+            select $"{job.Name} / {called.Name}";
+
+        Assert.Empty(SetupRepo.RequiredChecks.Except(reported));
+    }
 
     [Fact]
     public void ANewRepoGetsTheRulesetLabelsAndActionsPermission()

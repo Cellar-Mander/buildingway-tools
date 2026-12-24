@@ -16,8 +16,11 @@ internal sealed class SetupRepo(IGitHub github, string repo, TextWriter output, 
 
     public const string RulesetName = "Protect Main";
 
-    /// <summary>Check runs the main branch requires: shared buildingway-ci jobs as 'caller / job'.</summary>
-    public static readonly string[] RequiredChecks = ["test / test", "pr-build / build", "size / size", "lint / actionlint", "lint / zizmor"];
+    /// <summary>
+    /// Check runs the main branch requires, named as CI reports them: 'job in the plugin repo's caller
+    /// workflow / job in buildingway-ci'. A name CI never reports blocks every merge.
+    /// </summary>
+    public static readonly string[] RequiredChecks = ["test / test", "pr-build / build", "pr-size / size", "lint / actionlint", "lint / zizmor"];
 
     private bool changed;
 

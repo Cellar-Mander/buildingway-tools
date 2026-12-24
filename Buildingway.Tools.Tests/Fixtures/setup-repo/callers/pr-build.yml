@@ -1,0 +1,19 @@
+name: PR build
+
+on:
+  pull_request:
+    branches: [ main ]
+  # The release workflow dispatches this for its repo.json PR, which can't trigger it otherwise
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read  # Buildingway.Build from GitHub Packages
+
+jobs:
+
+  # Builds against the Dalamud pinned in .github/dalamud.env
+  pr-build:
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/pr-build.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
+    with:
+      plugin: SayMyName

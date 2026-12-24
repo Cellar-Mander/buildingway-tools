@@ -16,6 +16,7 @@
   <ItemGroup>
     <None Include="Fixtures\*.md" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\setup-repo\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\setup-repo\**\*.yml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
