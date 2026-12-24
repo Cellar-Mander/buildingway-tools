@@ -1,8 +1,10 @@
 name: Mutation
 
 # Advisory: Stryker.NET reports which plausible faults the tests would miss. No score threshold;
-# keep "mutation / mutation" and "mutation / kill-report" out of required checks. Label a PR
-# "mutation" for a full run instead of only the changed lines, e.g. when it deletes or weakens tests.
+# keep this workflow's jobs out of required checks. "mutation / mutation-check" still shows red when
+# a mutant on a PR's changed lines survived or no test reaches one; the label mutation-followup, which
+# only the maintainer adds, lets them through once that job is re-run. Label a PR "mutation" for a
+# full run instead of only the changed lines, e.g. when it deletes or weakens tests; that only informs.
 on:
   pull_request:
     types: [ opened, synchronize, reopened, labeled ]
@@ -18,12 +20,12 @@ permissions:
 
 jobs:
   mutation:
-    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@37dc3f08962c0976babeb8f80c04d3254c60e3da # v0.11.0
+    uses: Cellar-Mander/buildingway-ci/.github/workflows/mutation.yml@a9b98a47be25c42d2bbd8b2fc2c5b0b13a3f98e9 # v0.12.0
     permissions:
       contents: read
       packages: read
       actions: read
     with:
       test-project: Buildingway.Tools.Tests
-      # kill-report runs the tool this PR builds: the package can't list itself in its tool manifest
+      # mutation-check and kill-report run the tool this PR builds: the package can't list itself in its tool manifest
       buildingway-project: Buildingway.Tools
