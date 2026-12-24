@@ -9,7 +9,7 @@ namespace Buildingway.Tools;
 /// overwritten; local files are created when missing and only reported when they differ,
 /// since they may hold personal edits.
 /// </summary>
-internal sealed class SetupRepo(IGitHub github, string repo, string name, TextWriter output, bool check)
+internal sealed class SetupRepo(IGitHub github, string repo, TextWriter output, bool check)
 {
     /// <summary>The GitHub Actions app, which reports the required checks.</summary>
     private const int ActionsAppId = 15368;
@@ -26,7 +26,7 @@ internal sealed class SetupRepo(IGitHub github, string repo, string name, TextWr
     /// <param name="findGit">The checkout, looked up only once the arguments are valid.</param>
     public static int Run(string[] args, Func<Git> findGit, IGitHub github, TextWriter output, TextWriter error)
     {
-        string? repo = null, name = null;
+        string? repo = null;
         var check = false;
         for (var i = 0; i < args.Length; i++)
         {
@@ -38,30 +38,22 @@ internal sealed class SetupRepo(IGitHub github, string repo, string name, TextWr
                 case "--repo" when i + 1 < args.Length:
                     repo = args[++i];
                     break;
-                case "--name" when i + 1 < args.Length:
-                    name = args[++i];
-                    break;
                 default:
                     error.WriteLine("""
-                        Usage: dotnet buildingway setup-repo [--check] [--repo owner/name] [--name PluginName]
+                        Usage: dotnet buildingway setup-repo [--check] [--repo owner/name]
 
                         Sets the GitHub ruleset, merge settings, Actions permissions and labels a plugin repo
                         needs, and writes the local .claude/checks and .worktreeinclude (git-excluded).
                         Re-run it any time: it changes only what differs. --check reports without changing
                         anything and exits 1 if something would change.
-                        Repo and name come from the plugin's csproj (<RepoUrl>, file name) unless given.
+                        The repo comes from the plugin's csproj (<RepoUrl>) unless given.
                         """);
                     return 2;
             }
         }
         var git = findGit();
-        if (repo is null || name is null)
-        {
-            var plugin = PluginProject.Find(git.Top);
-            repo ??= plugin.Repo;
-            name ??= plugin.Name;
-        }
-        var setup = new SetupRepo(github, repo, name, output, check);
+        repo ??= PluginProject.Find(git.Top).Repo;
+        var setup = new SetupRepo(github, repo, output, check);
         setup.ApplyGitHub();
         // git prints the path with forward slashes on Windows
         setup.ApplyLocal(git.Top, Path.GetFullPath(git.Output("rev-parse", "--path-format=absolute", "--git-path", "info/exclude")));
@@ -249,21 +241,15 @@ internal sealed class SetupRepo(IGitHub github, string repo, string name, TextWr
     }
 
     /// <summary>The local dev-process files, kept off the remote.</summary>
-    public static IReadOnlyList<(string Path, string Content)> LocalFiles(string name) =>
+    public static readonly (string Path, string Content)[] LocalFiles =
     [
-        // {file}, {trx} and {name} are the checks hooks' placeholders; {{name}} is the plugin
-        (".claude/checks", $$"""
-            # Commands for ~/.claude/hooks/checks.sh and ~/.local/bin/pre-pr (key=value; {file} = edited file).
-            # --include ignores absolute paths silently, hence realpath. Whitespace/charset only: analyzer warnings already fail the build (TreatWarningsAsErrors).
-            lint=case {file} in *.cs) dotnet format whitespace {{name}}.slnx --verify-no-changes --include "$(realpath --relative-to=. {file})" ;; esac
-            stop=dotnet build {{name}}.slnx --nologo -v q && dotnet test {{name}}.Core.Tests --nologo --no-build
-            # Core.Tests only, like CI: the plugin project needs a Dalamud install to build.
-            revert_test=dotnet build {{name}}.Core.Tests --nologo -v q && dotnet test {{name}}.Core.Tests --nologo --no-build --logger "trx;LogFileName={trx}"
-            # dotnet buildingway mutant-triage: full run, one file's mutants, and the spec triage checks behaviour against.
-            # buildingway stryker caps the runners and memory to fit the machine, so a runaway mutant can't freeze it.
-            mutation_run=cd {{name}}.Core.Tests && dotnet buildingway stryker
-            mutation_rerun=cd {{name}}.Core.Tests && dotnet buildingway stryker --mutate "**/{name}"
+        (".claude/checks", """
+            # Read by skinkit's dev-tools plugin. No build, test, format, revert-check or mutation commands: CI (pr-build.yml, test.yml
+            # and mutation.yml) runs those, and running them here too would do the work twice (decision 10f576cf).
+            # The spec that mutant-triage checks behaviour against.
             spec=docs/design.md
+            # CI runs these on every PR, so pre-pr leaves them out.
+            ci_runs=mutation revert-check
 
             """),
         (".worktreeinclude", """
@@ -286,7 +272,7 @@ internal sealed class SetupRepo(IGitHub github, string repo, string name, TextWr
     /// <param name="excludeFile">The repo's info/exclude, shared by its worktrees.</param>
     public void ApplyLocal(string top, string excludeFile)
     {
-        foreach (var (path, content) in LocalFiles(name))
+        foreach (var (path, content) in LocalFiles)
         {
             var full = LocalPath(top, path);
             if (!File.Exists(full))
