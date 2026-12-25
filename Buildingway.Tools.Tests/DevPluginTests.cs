@@ -190,6 +190,9 @@ public sealed class DevPluginTests : IDisposable
         /// <summary>What gh prints for CI's jobs: name, status and conclusion, tab-separated.</summary>
         public string Jobs { get; set; } = "test / test\tcompleted\tsuccess";
 
+        /// <summary>The same for single commits; the others have <see cref="Jobs"/>.</summary>
+        public Dictionary<string, string> JobsOf { get; } = [];
+
         /// <summary>gh's exit code, or null when it isn't installed.</summary>
         public int? GhExitCode { get; set; } = 0;
 
@@ -201,7 +204,7 @@ public sealed class DevPluginTests : IDisposable
             Assert.Equal(("gh", "api", "-q"), (file, args[0], args[2]));
             Assert.Contains(".check_runs[]", args[3]);
             Asked.Add(args[1]);
-            return (GhExitCode ?? throw new ToolException("Couldn't start gh"), Jobs);
+            return (GhExitCode ?? throw new ToolException("Couldn't start gh"), JobsOf.GetValueOrDefault(args[1].Split('/')[4], Jobs));
         }
     }
 
@@ -627,6 +630,64 @@ public sealed class DevPluginTests : IDisposable
 
         AssertRefused(repo, "CI has no build or test job");
         AssertRefused(repo, "CI has no build or test job", "--without-ci");
+        AssertDeploys(repo, "--tested", "MyPlugin.Core.Tests");
+    }
+
+    /// <summary>Merges a pull request that changed code into main, as GitHub does, and returns its head and the merge.</summary>
+    private static (string Head, string Merge) MergePullRequest(PluginRepo repo, string? alsoOnMain = null)
+    {
+        repo.Git.Output("switch", "-q", "-c", "feature");
+        Write(repo, "MyPlugin/New.cs");
+        repo.Commit("New");
+        var head = repo.Git.Output("rev-parse", "HEAD");
+        repo.Git.Output("switch", "-q", "main");
+        if (alsoOnMain is not null)
+        {
+            Write(repo, alsoOnMain);
+            repo.Commit("Main moved on");
+        }
+        repo.Git.Output("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "-m", "Merge", "feature");
+        repo.Push("main");
+        return (head, repo.Git.Output("rev-parse", "HEAD"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("docs/more.md")]
+    public void AMergeCiDidntRunOnGoesByThePullRequestsJobs(string? alsoOnMain)
+    {
+        using var repo = new PluginRepo("MyPlugin");
+        var (head, merge) = MergePullRequest(repo, alsoOnMain);
+        dotnet.JobsOf[merge] = "";
+
+        dotnet.JobsOf[head] = "test / test\tcompleted\tfailure";
+        AssertRefused(repo, $"CI didn't pass for {head[..7]}: test / test (failure).");
+        dotnet.JobsOf[head] = "";
+        AssertRefused(repo, $"CI has no build or test job for {head[..7]}");
+        dotnet.JobsOf[head] = "test / test\tcompleted\tsuccess";
+        AssertDeploys(repo);
+    }
+
+    [Fact]
+    public void AMergesOwnJobsComeFirst()
+    {
+        // revert-check: not revert-sensitive (pins that the pull request's jobs don't hide the merge's own)
+        using var repo = new PluginRepo("MyPlugin");
+        var (_, merge) = MergePullRequest(repo);
+        dotnet.JobsOf[merge] = "test / test\tcompleted\tfailure";
+
+        AssertRefused(repo, $"CI didn't pass for {merge[..7]}: test / test (failure).");
+    }
+
+    [Fact]
+    public void AMergeWithOtherCodeThanThePullRequestNeedsToSayWhatWasTested()
+    {
+        // revert-check: not revert-sensitive (pins that the pull request's jobs don't count for code they didn't see)
+        using var repo = new PluginRepo("MyPlugin");
+        var (_, merge) = MergePullRequest(repo, "MyPlugin/OnMain.cs");
+        dotnet.JobsOf[merge] = "";
+
+        AssertRefused(repo, $"CI has no build or test job for {merge[..7]}");
         AssertDeploys(repo, "--tested", "MyPlugin.Core.Tests");
     }
 

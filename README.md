@@ -97,6 +97,9 @@ overwrite a build under test. The claim is a `.claim` folder there (created atom
 | Pushed, and CI's build and tests are running or didn't pass | with `--without-ci` |
 | Pushed, and they passed | as is |
 
+A merge commit that CI has no such job for goes by the merged pull request's jobs, unless its code
+differs from the pull request's (`main` had moved on).
+
 Markdown, `.github/`, `.claude/` and untracked files outside the projects' folders (except build
 files at the root, such as `Directory.Build.props`) don't count as code. CI's build and test jobs
 are those named `build` or `test`, or `<caller's job> / build` or `/ test` from a reusable

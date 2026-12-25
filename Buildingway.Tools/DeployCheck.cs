@@ -90,8 +90,16 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
 
     private bool CiPassed(string commit, string? tested, bool withoutCi)
     {
+        var found = Jobs(commit);
+        // CI runs on pull requests, and on main only weekly, so a merge has no jobs until then. The PR's stand in for
+        // them, when the merge added no other code.
+        if (found is { Count: 0 } && MergedHead(commit) is { } head)
+        {
+            commit = head;
+            found = Jobs(head);
+        }
         var at = commit[..7];
-        if (Jobs(commit) is not { } jobs)
+        if (found is not { } jobs)
         {
             error.WriteLine($"Warning: couldn't read CI's result for {at} from GitHub (gh api failed); deploying without it.");
             return true;
@@ -116,6 +124,13 @@ internal sealed class DeployCheck(Git git, ICommands commands, TextWriter error)
         return running.Count == 0 || Refuse(
             $"CI is still running for {at}: {string.Join(", ", running.Select(j => j.Name))}.",
             "Ask the user whether to deploy now or wait. Now: deploy again with --without-ci. Wait: deploy again once CI is done.");
+    }
+
+    /// <summary>The head that a merge commit merged, or null when it isn't a merge or its code differs from the head's.</summary>
+    private string? MergedHead(string commit)
+    {
+        var (code, head) = git.TryOutput("rev-parse", "--verify", "-q", $"{commit}^2");
+        return code == 0 && !Files("diff", "--name-only", "-z", head, commit).Any(IsCode) ? head : null;
     }
 
     /// <summary>CI's build and test jobs for a commit, without skipped ones, or null when GitHub can't be asked.</summary>
