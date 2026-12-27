@@ -71,9 +71,9 @@ internal static class StrykerHost
                 {
                     var clock = Stopwatch.StartNew();
                     var (code, peak) = RunInScope(systemdArgs(unit, plan.Args), unit);
-                    if (ticket is not null && peak > 0)
+                    if (ticket?.Log is { } log && peak > 0)
                     {
-                        LogPeak(StrykerQueue.PeakLine(DateTime.Now, Environment.CurrentDirectory, args, plan, peak, ticket, clock.Elapsed, code));
+                        LogPeak(log, StrykerQueue.PeakLine(DateTime.Now, Environment.CurrentDirectory, args, plan, peak, ticket, clock.Elapsed, code));
                     }
                     return code;
                 };
@@ -144,9 +144,8 @@ internal static class StrykerHost
     }
 
     /// <summary>Adds the run to run-guard's log; a log that can't be written doesn't fail the run.</summary>
-    private static void LogPeak(string line)
+    internal static void LogPeak(string path, string line)
     {
-        var path = StrykerQueue.PeaksPath(Environment.GetEnvironmentVariable("XDG_STATE_HOME"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);

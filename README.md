@@ -157,7 +157,9 @@ use `mutant-triage run` or `rerun` locally, set them in `.claude/checks` to comm
   starts itself again as `run-guard -- dotnet buildingway stryker ...`; one started by run-guard
   uses that ticket. run-guard refuses a run without `--mutate` or `--since`
   (`run-guard --full dotnet buildingway stryker` runs it anyway), and the run's wait and peak memory go in
-  its `peaks.jsonl`. On a CI runner (`CI=true` and `GITHUB_ACTIONS=true`) there is no queue.
+  the log its ticket names (`peaks.jsonl` in the dev-tools plugin's data folder; a run-guard from before
+  dev-tools 0.35.2 names none, so the run isn't logged). On a CI runner (`CI=true` and
+  `GITHUB_ACTIONS=true`) there is no queue.
   Every run then also takes a lock (per user, any repo), which is all that keeps runs apart without
   run-guard: a second `buildingway stryker` waits, naming the one that holds it, then sizes itself to the
   memory left, since two runs sized to half the free memory each could use it all. Bare
