@@ -27,7 +27,7 @@ public sealed class StrykerQueueTests : IDisposable
         File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Queue, "tickets")).FullName, $"{n}.json"), text);
 
     private void Running(int n, int pid, long start, string state = "running") => WriteTicket(n,
-        $$"""{"n": {{n}}, "cmd": "x", "cwd": "/x", "issued": 1000.25, "state": "{{state}}", "pid": {{pid}}, "start": {{start}}, "began": 1012.75}""");
+        $$"""{"n": {{n}}, "cmd": "x", "cwd": "/x", "issued": 1000.25, "state": "{{state}}", "pid": {{pid}}, "start": {{start}}, "began": 1012.75, "log": "/data/peaks.jsonl"}""");
 
     /// <summary>A folder on PATH with a run-guard in it.</summary>
     private string PathWithRunGuard()
@@ -58,7 +58,7 @@ public sealed class StrykerQueueTests : IDisposable
 
         var entry = Enter(path: PathWithRunGuard());
 
-        Assert.Equal(new StrykerQueue.Entry(new StrykerQueue.Ticket(7, 12.5), null), entry);
+        Assert.Equal(new StrykerQueue.Entry(new StrykerQueue.Ticket(7, 12.5, "/data/peaks.jsonl"), null), entry);
         Assert.Equal(entry, Enter(requeued: true, path: PathWithRunGuard()));
     }
 
@@ -179,13 +179,32 @@ public sealed class StrykerQueueTests : IDisposable
         Assert.Equal($"Couldn't start {missing}: No such file or directory", e.Message);
     }
 
-    [Theory]
-    [InlineData("/state", "/state/run-guard/peaks.jsonl")]
-    [InlineData("", "/home/u/.local/state/run-guard/peaks.jsonl")]
-    [InlineData(null, "/home/u/.local/state/run-guard/peaks.jsonl")]
-    public void TheLogIsRunGuards(string? stateHome, string expected)
+    [Fact]
+    public void ATicketFromAnOlderRunGuardNamesNoLog()
     {
-        Assert.Equal(expected, StrykerQueue.PeaksPath(stateHome, "/home/u").Replace('\\', '/'));
+        Family();
+        WriteTicket(7, """{"n": 7, "state": "running", "pid": 10, "start": 100, "issued": 1000.25, "began": 1012.75}""");
+
+        Assert.Equal(new StrykerQueue.Ticket(7, 12.5, null), StrykerQueue.HeldTicket(Path.Combine(Queue, "tickets"), 30, Proc));
+    }
+
+    [Fact]
+    public void TheLineIsAddedToTheLogTheTicketNames()
+    {
+        var log = Path.Combine(root, "data", "peaks.jsonl");
+
+        StrykerHost.LogPeak(log, "first");
+        StrykerHost.LogPeak(log, "second");
+
+        Assert.Equal("first\nsecond\n", File.ReadAllText(log));
+    }
+
+    [Fact]
+    public void ALogThatCantBeWrittenDoesntFailTheRun()
+    {
+        StrykerHost.LogPeak(root, "line");
+
+        Assert.Empty(Directory.GetFileSystemEntries(root));
     }
 
     [Fact]
@@ -196,7 +215,7 @@ public sealed class StrykerQueueTests : IDisposable
 
         var line = StrykerQueue.PeakLine(
             new DateTime(2026, 12, 24, 16, 5, 9), "/repo/a", ["--mutate", "**/It's.cs", "-c", "4"], plan, 1562 * mib,
-            new StrykerQueue.Ticket(7, 12.6), TimeSpan.FromSeconds(80.4), 3);
+            new StrykerQueue.Ticket(7, 12.6, null), TimeSpan.FromSeconds(80.4), 3);
 
         Assert.DoesNotContain('\n', line);
         using var json = JsonDocument.Parse(line);

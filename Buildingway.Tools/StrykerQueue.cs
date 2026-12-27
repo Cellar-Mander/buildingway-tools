@@ -8,8 +8,8 @@ namespace Buildingway.Tools;
 /// `buildingway stryker`'s place in run-guard's queue (skinkit's dev-tools plugin), which runs one
 /// local test, build or mutation run at a time. A run that has no ticket starts itself again
 /// through run-guard; the one run-guard started finds its ticket and goes ahead. The queue's rules
-/// (order, free memory, no full runs) stay in run-guard; this reads its ticket files and appends to its
-/// log, so it relies on the fields named here.
+/// (order, free memory, no full runs) stay in run-guard; this reads its ticket files and appends to the
+/// log they name, so it relies on the fields named here.
 /// </summary>
 internal static partial class StrykerQueue
 {
@@ -17,7 +17,8 @@ internal static partial class StrykerQueue
     public const string RequeuedVariable = "BUILDINGWAY_STRYKER_REQUEUED";
 
     /// <param name="WaitedSeconds">How long the ticket waited for its turn.</param>
-    internal sealed record Ticket(long Number, double WaitedSeconds);
+    /// <param name="Log">run-guard's log of each run's wait and peak memory; null from a run-guard that doesn't name it.</param>
+    internal sealed record Ticket(long Number, double WaitedSeconds, string? Log);
 
     /// <summary>What to do: run on <paramref name="Ticket"/>, start again through <paramref name="RunGuard"/>, or (neither) run without the queue.</summary>
     internal sealed record Entry(Ticket? Ticket, string? RunGuard);
@@ -84,7 +85,10 @@ internal static partial class StrykerQueue
                 if (t.GetProperty("state").GetString() == "running")
                 {
                     found[(t.GetProperty("pid").GetInt32(), t.GetProperty("start").GetInt64())] =
-                        new Ticket(t.GetProperty("n").GetInt64(), t.GetProperty("began").GetDouble() - t.GetProperty("issued").GetDouble());
+                        new Ticket(
+                            t.GetProperty("n").GetInt64(),
+                            t.GetProperty("began").GetDouble() - t.GetProperty("issued").GetDouble(),
+                            t.TryGetProperty("log", out var log) ? log.GetString() : null);
                 }
             }
             catch (Exception e) when (e is IOException or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
@@ -128,10 +132,6 @@ internal static partial class StrykerQueue
         .. Path.GetFileName(processPath) == "buildingway" ? (string[])[processPath!] : ["dotnet", "buildingway"],
         "stryker", .. args,
     ];
-
-    /// <summary>run-guard's log of each run's wait and peak memory.</summary>
-    public static string PeaksPath(string? stateHome, string home) =>
-        Path.Combine(string.IsNullOrEmpty(stateHome) ? Path.Combine(home, ".local", "state") : stateHome, "run-guard", "peaks.jsonl");
 
     /// <summary>The run's line for run-guard's log, with the fields run-guard writes for the runs it fences.</summary>
     public static string PeakLine(DateTime at, string cwd, string[] args, Stryker.Plan plan, long peakBytes, Ticket ticket, TimeSpan took, int exit) =>
