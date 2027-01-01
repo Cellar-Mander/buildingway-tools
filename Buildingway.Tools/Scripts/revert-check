@@ -12,9 +12,9 @@ comment lines just above it) with:  revert-check: not revert-sensitive (<reason>
 --json PATH also writes each new or changed test's group (guards, unguarded, marked, needs_new,
 cant_tell) as JSON, for `mutant-triage tests --revert PATH`.
 
-Never touches the working tree. Exits 0, except with --ci, where an unguarded unmarked test
-exits 1 and is annotated for GitHub Actions (leave the job out of required checks so it
-informs without blocking).
+Never touches the working tree. Exits 0, except with --ci, where it exits 1 if the tests fail at
+HEAD, so that nothing could be checked, or if a test is unguarded and unmarked. That test is
+annotated for GitHub Actions (leave the job out of required checks so it informs without blocking).
 
 Per-project settings in .claude/checks (key=value), read at HEAD, or from the working tree when
 HEAD has none (a git-excluded local file):
@@ -41,6 +41,7 @@ dotnet build servers are turned off.
 
 import argparse
 import ast
+import collections
 import contextlib
 import fnmatch
 import json
@@ -54,7 +55,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 TEST_PATH = re.compile(
@@ -72,9 +73,12 @@ LINE_TESTS = [
     re.compile(r"^(?P<ind>\s*)func\s+(?P<name>Test\w+)\s*\("),
     re.compile(r"""^(?P<ind>\s*)(?:it|test)\s*\(\s*(?P<q>['"`])(?P<name>.+?)(?P=q)"""),
 ]
-# A test marked by an attribute above it: C# [Fact] and friends, Rust #[test].
+# A test marked by an attribute above it or on its line: C# [Fact] and friends, Rust #[test].
 ATTR_TEST = re.compile(r"^(\s*)(?:\[(?:Fact|Theory|Test|TestCase|TestMethod)\b|#\[(?:\w+::)?test\b)")
 ATTR_NAME = re.compile(r"\bfn\s+(\w+)|\b(\w+)\s*\(")
+# Whole attributes and the code after them on one line: [Fact] public void A() { }. Brackets in strings don't count.
+ATTRS_THEN_CODE = re.compile(r'''^\s*(?:#?\[(?:"""(?:(?!""").)*"""|@"(?:[^"]|"")*"|"(?!"")(?:\\.|[^"\\])*"'''
+                             r"""|'(?:\\.|[^'\\])+'|@(?!")|[^\[\]"'@]|\[[^\[\]"]*\])*\]\s*)+(?P<code>\w.*)""")
 BOUNDARY = re.compile(r"^(\s*)(?:def |async def |class |func |fn |pub |\[|#\[|public |private |protected |internal "
                       r"|static |it\(|test\(|describe\()")
 # A line that only closes brackets: one indented less than a test closes the class, module or
@@ -93,10 +97,15 @@ def line_test(line):
 
 
 def git(*args, cwd=None, check=True):
-    r = subprocess.run(["git", *args], check=False, cwd=cwd, capture_output=True, text=True)
-    if check and r.returncode != 0:
+    r = subprocess.run(["git", *args], check=False, cwd=cwd, capture_output=True, errors="surrogateescape")
+    if check and r.returncode:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout
+
+
+def git_list(command, *args, cwd):
+    """The fields a git command lists. Without -z, git quotes file names that aren't plain ASCII."""
+    return git(command, "-z", *args, cwd=cwd).split("\0")[:-1]
 
 
 def config(root, head):
@@ -111,7 +120,7 @@ def config(root, head):
     cfg = {}
     for line in text.splitlines():
         k, sep, v = line.partition("=")
-        if sep and k.strip() and not k.lstrip().startswith("#"):
+        if sep:  # a comment's key starts with #, so nothing looks it up
             cfg.setdefault(k.strip(), v.strip())
     return cfg
 
@@ -131,12 +140,46 @@ def changed_tests(path, old, new):
     Compared by text rather than by diff lines: a test inserted next to one that starts with the
     same lines (e.g. [Fact]) gives an ambiguous diff that can land in the neighbour's span. Edits
     to whole-line comments and whitespace don't count, so adding or removing a marker doesn't."""
-    def code(lines, d):
-        return tuple(" ".join(ln.split()) for ln in lines[d.start:d.end] if ln.strip() and not LINE_COMMENT.match(ln))
+    before = {d.code for d in test_defs(path, old)}
+    return [d for d in test_defs(path, new) if d.code not in before]
 
-    old_lines, new_lines = old.splitlines(), new.splitlines()
-    before = {code(old_lines, d) for d in test_defs(path, old)}
-    return [d for d in test_defs(path, new) if code(new_lines, d) not in before]
+
+def changed_files(root, mb, head):
+    """[(status, path)] of what differs between two commits. A rename is a delete and an add."""
+    fields = git_list("diff", "--name-status", "--no-renames", mb, head, cwd=root)
+    return list(zip(fields[::2], fields[1::2]))  # each file is two fields: status, name
+
+
+def tests_changed_in(root, mb, head, tests):
+    """The tests that are new or changed at head, in its test files [(status, path)]."""
+    defs = []
+    for status, f in tests:
+        if status != "D":
+            old = git("show", f"{mb}:{f}", cwd=root, check=False)  # an added file isn't there: empty
+            defs += changed_tests(f, old, git("show", f"{head}:{f}", cwd=root))
+    return defs
+
+
+def product_in(changes, cfg):
+    """The changed files [(status, path)] that are neither tests nor docs, so that reverting them can prove something."""
+    globs = cfg.get("revert_tests", "").split()
+    docs = cfg["revert_docs"].split() if "revert_docs" in cfg else DOC_GLOBS
+    return [(s, f) for s, f in changes
+            if not is_test_path(f, globs) and not f.startswith(KEEP) and not is_doc_path(f, docs)]
+
+
+def changes_product(root, base, head):
+    """Whether a branch changes any product since it left base, for bin/push-guard-hook."""
+    mb = git("merge-base", base, head, cwd=root, check=False).strip()
+    return bool(mb and product_in(changed_files(root, mb, head), config(root, head)))
+
+
+def branch_tests(root, base, head):
+    """The tests that are new or changed on a branch since it left base, for bin/push-guard-hook."""
+    mb = git("merge-base", base, head, cwd=root, check=False).strip()
+    globs = config(root, head).get("revert_tests", "").split()
+    files = changed_files(root, mb, head) if mb else []
+    return tests_changed_in(root, mb, head, [(s, f) for s, f in files if is_test_path(f, globs)])
 
 
 @dataclass
@@ -146,7 +189,8 @@ class TestDef:
     line: int  # 1-based, the def or attribute line
     start: int  # 0-based span [start, end) including leading comments
     end: int
-    marked: bool = False
+    marked: bool
+    code: tuple = ()  # its lines without comment lines and indentation
 
 
 def python_def_ends(path, text):
@@ -162,12 +206,21 @@ def python_def_ends(path, text):
     return {n.lineno: n.end_lineno for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
 
+def named_after_attributes(line):
+    """The name of the method that starts on this line after its attributes, or None."""
+    m = ATTRS_THEN_CODE.match(line)
+    n = m and ATTR_NAME.search(m.group("code"))
+    return n and (n.group(1) or n.group(2))
+
+
 def in_attributes(line, indent):
     """Whether a line below a test attribute indented `indent` is still among its attributes. Comment and
     blank lines (a [Theory]'s commented rows) are, and so is an attribute's continuation line (an
-    [InlineData(...)] over two lines), which is indented deeper than the attribute; the method is not."""
-    return (line.lstrip().startswith(("[", "#[")) or not line.strip()
-            or len(line) - len(line.lstrip()) > indent or bool(LINE_COMMENT.match(line)))
+    [InlineData(...)] over two lines), which is indented deeper than the attribute; the method is not, nor is
+    a line where it follows its attributes."""
+    if len(line) - len(line.lstrip()) > indent or not line.strip() or LINE_COMMENT.match(line):
+        return True
+    return line.lstrip().startswith(("[", "#[")) and not named_after_attributes(line)
 
 
 def test_defs(path, text):
@@ -182,21 +235,22 @@ def test_defs(path, text):
             found.append((i, i + 1, *t))
         elif ATTR_TEST.match(lines[i]):
             indent = len(ATTR_TEST.match(lines[i]).group(1))
-            j = next((k for k in range(i, len(lines)) if not in_attributes(lines[k], indent)), len(lines))
-            n = ATTR_NAME.search(lines[j]) if j < len(lines) else None
-            if n:
-                found.append((i, j + 1, indent, n.group(1) or n.group(2)))
+            for j in range(i, len(lines)):
+                if not in_attributes(lines[j], indent):
+                    n = ATTR_NAME.search(lines[j])
+                    name = named_after_attributes(lines[j]) or (n and (n.group(1) or n.group(2)))
+                    if name:
+                        found.append((i, j + 1, indent, name))
+                    break
             i = j
         i += 1
     starts = []
     for i, *_ in found:  # leading comments, decorators and attributes belong to the test below them
-        while i > 0 and COMMENT.match(lines[i - 1]) and not line_test(lines[i - 1]):
+        while i and COMMENT.match(lines[i - 1]) and not named_after_attributes(lines[i - 1]):
             i -= 1
         starts.append(i)
     defs = []
-    for k, (i, body, indent, name) in enumerate(found):
-        start = starts[k]
-        end = starts[k + 1] if k + 1 < len(found) else len(lines)
+    for (i, body, indent, name), start, end in zip(found, starts, [*starts[1:], len(lines)]):
         end = min(end, py_ends.get(i + 1, end))
         for j in range(body, end):
             b = BOUNDARY.match(lines[j])
@@ -204,10 +258,11 @@ def test_defs(path, text):
             if (b and len(b.group(1)) <= indent) or (c and len(c.group(1)) < indent):
                 end = j
                 break
-        while end > body and not lines[end - 1].strip():  # blank lines after a test aren't part of it
+        while not lines[end - 1].strip():  # blank lines after a test aren't part of it
             end -= 1
         marked = any(MARKER.search(x) for x in lines[start:end])
-        defs.append(TestDef(name, path, i + 1, start, end, marked))
+        code = tuple(" ".join(ln.split()) for ln in lines[start:end] if ln.strip() and not LINE_COMMENT.match(ln))
+        defs.append(TestDef(name, path, i + 1, start, end, marked, code))
     return defs
 
 
@@ -217,28 +272,39 @@ def short_name(name):
 
 
 def merge(results, name, outcome):
-    rank = {"skip": 0, "pass": 1, "fail": 2}
-    old = results.get(name)
-    if old is None or rank[outcome] > rank[old]:
-        results[name] = outcome
+    """Tests that share a name count as one: failed if any failed, else passed if any passed."""
+    results[name] = max(results.get(name, outcome), outcome, key=("skip", "pass", "fail").index)
 
 
-def parse_unittest(output):
-    """Per-test outcomes from unittest -v output, or None if it isn't verbose unittest output."""
-    results, cur = {}, None
+def in_module(name, where):
+    """(module, test) from a unittest line `name (where)`: where is pkg.module.Class, from Python 3.11 with .name."""
+    return where.removesuffix(f".{name}").split(".")[-2:][0], name
+
+
+def parse_unittest(output, own=None):
+    """Per-test outcomes from unittest -v output, or None if it isn't verbose unittest output. Also puts them in
+    own by (module, test), since tests in two files may share a name."""
+    results = {}
+    own = {} if own is None else own
+    ran, cur = [], None  # [name, (module, name), outcome] per test, merged once its whole output is read
     # A test whose subTest failed prints "... " with no outcome, so the next test shares its line.
     name_at = re.compile(r"(?:^| \.\.\. )(\w+) \(([\w.]+)\)")
     for line in output.splitlines():
-        m = re.match(r"^(FAIL|ERROR): (\w+) \(", line)
+        m = re.match(r"^(FAIL|ERROR): (\w+) \(([\w.]*)", line)
         if m:
-            merge(results, m.group(2), "fail")
+            ran.append([m.group(2), in_module(m.group(2), m.group(3)), "fail"])
             continue
         for m in name_at.finditer(line):
-            cur = m.group(1)
-            if m.group(2).split(".")[-1] == cur or m.group(1).startswith("test"):
-                merge(results, cur, "pass")
+            name = m.group(1)
+            is_test = m.group(2).split(".")[-1] == name or name.startswith("test")
+            cur = [name, in_module(*m.groups()), "pass" if is_test else None]  # None: setUpClass counts only if skipped
+            ran.append(cur)
         if cur and re.search(r" \.\.\. skipped", line):
-            results[cur] = "skip" if results.get(cur) != "fail" else "fail"
+            cur[2] = "skip"
+    for name, key, outcome in ran:
+        if outcome:
+            merge(results, name, outcome)
+            merge(own, key, outcome)
     return results or None
 
 
@@ -258,8 +324,8 @@ def parse_cargo(output):
     return results or None
 
 
-def parse_output(output):
-    return parse_unittest(output) or parse_go(output) or parse_cargo(output)
+def parse_output(output, own=None):
+    return parse_unittest(output, own) or parse_go(output) or parse_cargo(output)
 
 
 def parse_junit(path):
@@ -275,8 +341,8 @@ def parse_trx(path):
     results = {}
     for el in ET.parse(path).iter():
         if el.tag.endswith("UnitTestResult"):
-            o = el.get("outcome", "")
-            merge(results, short_name(el.get("testName", "")), "pass" if o == "Passed" else "fail" if o == "Failed" else "skip")
+            outcome = {"Passed": "pass", "Failed": "fail"}.get(el.get("outcome"), "skip")
+            merge(results, short_name(el.get("testName", "")), outcome)
     return results
 
 
@@ -286,6 +352,7 @@ class Run:
     results: dict  # short name -> pass|fail|skip, or None without per-test results
     output: str
     timed_out: bool = False
+    own: dict = field(default_factory=dict)  # (module, test name) -> the same, where the output names modules
 
 
 # Build servers (MSBuild nodes, VBCSCompiler, the MSBuild server) would outlive each run.
@@ -297,33 +364,36 @@ def own_cgroup_capped():
     revert-check run inside another's tests): a scope of our own would escape it, not nest in it."""
     try:
         with open("/proc/self/cgroup") as f:
-            path = next(ln.split(":", 2)[2].strip() for ln in f if ln.startswith("0::"))
+            path = next(ln.removeprefix("0::").strip() for ln in f if ln.startswith("0::"))
         with open(f"/sys/fs/cgroup{path}/memory.max") as f:
-            return f.read().strip() != "max"
+            return not f.read().startswith("max")
     except (OSError, StopIteration):
         return False
 
 
 def memory_ceiling(ci):
-    """(systemd-run -p arguments for the memory ceiling, or None to run uncapped; a note to print or "")."""
+    """(systemd-run arguments for the memory ceiling, or None to run uncapped; a note to print or "")."""
     if ci or os.environ.get("CI") == "true" or not sys.platform.startswith("linux"):
         return None, ""
     if own_cgroup_capped():
         return None, ""
     mb = os.environ.get("REVERT_CHECK_MEMORY_MB", "")
-    if mb == "0":
-        return None, ""
     if mb:
         ceiling = int(mb) * 1048576
     else:
         with open("/proc/meminfo") as f:
             avail = next(int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:"))
         ceiling = avail // 2
+    if not ceiling:
+        return None, ""
     props = ["-p", f"MemoryMax={ceiling}", "-p", "MemorySwapMax=0"]
     if shutil.which("systemd-run"):
-        for extra in (["-p", "OOMPolicy=continue"], []):  # systemd before 253 rejects OOMPolicy on a scope
+        # systemd before 253 rejects OOMPolicy on a scope. One before 254 doesn't know --expand-environment, without
+        # which newer ones (259 does) put variables into the test command: `$$` arrives as `$`.
+        oom = ["-p", "OOMPolicy=continue"]
+        for extra in ([*oom, "--expand-environment=no"], oom, []):
             probe = ["systemd-run", "--user", "--scope", "--quiet", "--collect", *props, *extra, "true"]
-            if subprocess.run(probe, check=False, capture_output=True).returncode == 0:
+            if not subprocess.run(probe, check=False, capture_output=True).returncode:
                 return props + extra, ""
     return None, "warning: no systemd user session to set a memory ceiling in; running the tests without one."
 
@@ -361,13 +431,13 @@ def run_tests(cmd, cwd, tmp, label, timeout, ceiling=None):
         out_f.seek(0)
         err_f.seek(0)
         out = out_f.read() + err_f.read()
-    results = None
+    results, own = None, {}
     try:
-        if "{junit}" in cmd and os.path.exists(report["junit"]):
+        if os.path.exists(report["junit"]):
             results = parse_junit(report["junit"])
-        elif "{trx}" in cmd and os.path.exists(report["trx"]):
+        elif os.path.exists(report["trx"]):
             results = parse_trx(report["trx"])
-        elif "{trxdir}" in cmd and os.path.isdir(report["trxdir"]):  # one .trx per test project
+        elif os.path.isdir(report["trxdir"]):  # one .trx per test project
             results = {}
             for f in sorted(os.listdir(report["trxdir"])):
                 if f.endswith(".trx"):
@@ -375,18 +445,18 @@ def run_tests(cmd, cwd, tmp, label, timeout, ceiling=None):
                         merge(results, name, outcome)
             results = results or None
         else:
-            results = parse_output(out)
+            results = parse_output(out, own)
     except ET.ParseError:
         results = None
-    return Run(proc.returncode, results, out)
+    return Run(proc.returncode, results, out, own=own)
 
 
 def detect_command(root, head):
     """The project's test command when .claude/checks names none, in the order checks.sh uses."""
-    top = set(git("ls-tree", "--name-only", head, cwd=root).splitlines())
+    top = set(git_list("ls-tree", "--name-only", head, cwd=root))
 
     def show(f):
-        return git("show", f"{head}:{f}", cwd=root, check=False)
+        return git("show", f"{head}:{f}", cwd=root)
 
     if "Makefile" in top:
         for target in ("check", "test"):
@@ -411,7 +481,7 @@ def detect_command(root, head):
         return "pytest -q --junitxml={junit}"
     for d in dirs:
         if any(re.match(r"test_\w*\.py$", os.path.basename(f))
-               for f in git("ls-tree", "-r", "--name-only", head, d, cwd=root).splitlines()):
+               for f in git_list("ls-tree", "-r", "--name-only", head, d, cwd=root)):
             return f"python3 -m unittest discover -s {d} -v"
     return None
 
@@ -461,32 +531,71 @@ def needs_new_code(output, wt, globs, product):
     return files, ""
 
 
+def run_reverted(run, wt, globs, product):
+    """(the last run, the test files that need the new code, why other tests didn't run) with the product
+    reverted in wt; run(label) runs the tests there.
+
+    A compiler may stop at the first errors it finds (Roslyn reports declaration errors and skips method
+    bodies), hiding other test files that need the new code. While nothing ran and every error is in a
+    test file, this sets those files aside and builds again; the tests left then get a real verdict."""
+    reverted = run("reverted")
+    needs_files, needs_note = set(), ""
+    for n in range(1, MAX_REBUILDS + 1):
+        files, note = needs_new_code(reverted.output, wt, globs, product) if reverted.rc else (set(), "")
+        files -= needs_files
+        if not files:
+            return reverted, needs_files, needs_note
+        needs_files |= files
+        needs_note = note
+        if reverted.results is not None:  # the other tests ran: nothing is hidden
+            return reverted, needs_files, needs_note
+        for f in files:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(wt, f))
+        reverted = run(f"reverted{n}")
+    return reverted, needs_files, needs_note
+
+
+def by_value(mapping):
+    """{value: the keys that have it}, an empty set for a value that none has."""
+    keys = collections.defaultdict(set)
+    for k, v in mapping.items():
+        keys[v].add(k)
+    return keys
+
+
+def outcome(run, d, head):
+    """The outcome of test d in run, or None if it didn't run. A test of the same name in another file doesn't count
+    where the run at HEAD shows d's own file."""
+    key = os.path.splitext(os.path.basename(d.path))[0], d.name
+    return run.own.get(key) if key in head.own else run.results.get(d.name)
+
+
 def classify(defs, head, reverted, needs=(set(), "")):
     """Sort new/changed tests by what the reverted run says about them."""
     out = {"guards": [], "unguarded": [], "marked": [], "needs_new": [], "cant_tell": []}
     needs_files, needs_note = needs
     for d in defs:
+        passes = "marked" if d.marked else "unguarded"
         if d.path in needs_files and not reverted.timed_out and (
-                reverted.results is None or reverted.results.get(d.name) is None):
+                reverted.results is None or outcome(reverted, d, head) is None):
             out["needs_new"].append((d, ""))
         elif head.results is not None:
-            h = head.results[d.name]
-            r = reverted.results.get(d.name) if reverted.results is not None else None
-            if h != "pass":
-                out["cant_tell"].append((d, f"{h} at HEAD"))
-            elif r == "fail":
-                out["guards"].append((d, ""))
-            elif r == "pass":
-                out["marked" if d.marked else "unguarded"].append((d, ""))
+            h = outcome(head, d, head)
+            r = outcome(reverted, d, head) if reverted.results is not None else None
+            group = {("pass", "fail"): "guards", ("pass", "pass"): passes}.get((h, r))
+            if group:
+                out[group].append((d, ""))
             else:
-                why = "the reverted run timed out" if reverted.timed_out else (
-                    "skipped with the product reverted" if r == "skip" else needs_note or
+                why = {"fail": "fail at HEAD", "skip": "skip at HEAD"}.get(h) or (
+                    "the reverted run timed out" if reverted.timed_out else
+                    "skipped with the product reverted" if r else needs_note or
                     "did not run with the product reverted (build or collection failure?)")
                 out["cant_tell"].append((d, why))
         elif reverted.timed_out:
             out["cant_tell"].append((d, "the reverted run timed out"))
-        elif reverted.rc == 0:
-            out["marked" if d.marked else "unguarded"].append((d, "the whole suite passes with the product reverted"))
+        elif not reverted.rc:
+            out[passes].append((d, "the whole suite passes with the product reverted"))
         else:
             why = "the suite fails with the product reverted, but there are no per-test results to say which failed"
             out["cant_tell"].append((d, why))
@@ -527,7 +636,7 @@ def report(groups, others, header, footer, ci):
                   f"code, or mark it 'revert-check: not revert-sensitive (<reason>)'.")
         step = os.environ.get("GITHUB_STEP_SUMMARY")
         if step:
-            with open(step, "a") as f:
+            with open(step, "a", errors="backslashreplace") as f:
                 f.write("## revert-check\n\n```\n" + text + "\n```\n")
 
 
@@ -536,7 +645,7 @@ def write_json(path, base, mb, head, groups, product):
              for key, items in groups.items() for d, why in items]
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"base": base, "merge_base": mb, "head": head, "tests": tests,
-                   "product": [{"status": s, "path": p} for s, p in product]}, f, indent=1)
+                   "product": [{"status": s, "path": p} for s, p in product]}, f, indent=" ")
         f.write("\n")
 
 
@@ -552,6 +661,16 @@ def log(root, base, groups, secs, ci):
     counts = "\t".join(f"{k}={len(v)}" for k, v in groups.items())
     with open(path, "a") as f:
         f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')}\t{root}\t{base}\t{counts}\t{secs}s\n")
+
+
+def make_folders_writable(top):
+    """Lets the folders under top be deleted: a read-only one, as in Go's module cache, keeps its files. Leaves the
+    files' modes alone, since a hard link shares its mode with files outside top."""
+    for folder, subfolders, _ in os.walk(top):  # top down, so a folder is opened up before os.walk reads it
+        for path in (os.path.join(folder, name) for name in subfolders):
+            if not os.path.islink(path):
+                with contextlib.suppress(OSError):  # another user's, say from a container
+                    os.chmod(path, 0o700)
 
 
 def main(argv=None):
@@ -592,11 +711,10 @@ def main(argv=None):
         return 0
 
     globs = cfg.get("revert_tests", "").split()
-    changes = [ln.split("\t", 1) for ln in git("diff", "--name-status", "--no-renames", mb, head, cwd=root).splitlines()]
+    changes = changed_files(root, mb, head)
+    added = by_value({f: s for s, f in changes})["A"]
     tests = [(s, f) for s, f in changes if is_test_path(f, globs)]
-    docs = cfg["revert_docs"].split() if "revert_docs" in cfg else DOC_GLOBS
-    product = [(s, f) for s, f in changes
-               if not is_test_path(f, globs) and not f.startswith(KEEP) and not is_doc_path(f, docs)]
+    product = product_in(changes, cfg)
     if not tests:
         say(f"no test files changed since {base}. Nothing to prove.")
         return 0
@@ -604,12 +722,7 @@ def main(argv=None):
         say(f"only tests changed since {base}; there are no product changes to revert. Nothing to prove.")
         return 0
 
-    defs = []
-    for status, f in tests:
-        if status == "D":
-            continue
-        old = git("show", f"{mb}:{f}", cwd=root) if status != "A" else ""
-        defs += changed_tests(f, old, git("show", f"{head}:{f}", cwd=root))
+    defs = tests_changed_in(root, mb, head, tests)
     if not defs:
         say(f"test files changed since {base}, but no test function in them did. Nothing to prove.")
         return 0
@@ -627,42 +740,24 @@ def main(argv=None):
     try:
         git("worktree", "add", "-q", "--detach", wt, head, cwd=root)
         at_head = run_tests(cmd, wt, tmp, "head", timeout, ceiling)
-        if at_head.rc != 0:
+        if at_head.rc:
             why = "timed out" if at_head.timed_out else f"exit {at_head.rc}"
             if ceiling and at_head.rc in (-9, 137):
                 why += ", killed: likely over the memory ceiling; REVERT_CHECK_MEMORY_MB sets it"
             print(f"revert-check: the tests fail at HEAD ({why}, command: {cmd}), so whether the new tests guard "
                   f"the change can't be checked. Last lines:")
             print("\n".join(at_head.output.splitlines()[-15:]))
-            return 0
-        restore = [f for s, f in product if s != "A"]
+            return 1 if a.ci else 0
+        restore = [f for _, f in product if f not in added]
         if restore:
             git("checkout", mb, "--", *restore, cwd=wt)
-        for s, f in product:
-            if s == "A":
+        for _, f in product:
+            if f in added:
                 os.remove(os.path.join(wt, f))
-        reverted = run_tests(cmd, wt, tmp, "reverted", timeout, ceiling)
-        # A compiler may stop at the first errors it finds (Roslyn reports declaration errors and
-        # skips method bodies), hiding other test files that need the new code. While nothing ran
-        # and every error is in a test file, set those files aside and build again; the tests
-        # left then get a real verdict.
-        needs_files, needs_note = set(), ""
-        for n in range(1, MAX_REBUILDS + 1):
-            if reverted.rc == 0 or reverted.timed_out:
-                break
-            files, note = needs_new_code(reverted.output, wt, globs, product)
-            files -= needs_files
-            if not files:
-                break
-            needs_files |= files
-            needs_note = note
-            if reverted.results is not None:  # the other tests ran: nothing is hidden
-                break
-            for f in files:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(os.path.join(wt, f))
-            reverted = run_tests(cmd, wt, tmp, f"reverted{n}", timeout, ceiling)
+        reverted, needs_files, needs_note = run_reverted(
+            lambda label: run_tests(cmd, wt, tmp, label, timeout, ceiling), wt, globs, product)
     finally:
+        make_folders_writable(tmp)
         git("worktree", "remove", "--force", wt, cwd=root, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
     secs = round(time.time() - start)
@@ -673,7 +768,7 @@ def main(argv=None):
     names = {d.name for d in defs}
     others = set()
     if at_head.results is not None and reverted.results is not None:
-        others = {n for n, o in reverted.results.items() if o == "fail" and at_head.results.get(n) == "pass"} - names
+        others = by_value(reverted.results)["fail"] & by_value(at_head.results)["pass"] - names
     header = (f"revert-check: reran this branch's tests with its product (non-test) changes reverted to {base} "
               f"({mb[:8]}), to see whether its new or changed tests guard those changes. A test that still passes "
               f"on the old code doesn't.")
@@ -689,5 +784,6 @@ def main(argv=None):
     return 1 if a.ci and groups["unguarded"] else 0
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no mutate: Eq_LtE: run as a script, or imported by the tests as revert_check, which sorts after __main__
+    sys.stdout.reconfigure(errors="backslashreplace")  # a file name need not be valid UTF-8
     sys.exit(main())
